@@ -1,0 +1,17 @@
+[Unit]
+Description=Image Dock browser uploader
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/workspace/image-dock
+ExecStart=%h/.local/bin/node --env-file=.env server.js
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target

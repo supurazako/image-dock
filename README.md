@@ -1,0 +1,177 @@
+# Image Dock
+
+自分の画像を、自分のURLで。ブラウザから貼り付け・ドラッグ＆ドロップでアップロードする個人用画像ライブラリです。
+
+- URLコピー：Discordなどでリンクを共有
+- アップロード後に画像名を変更可能。公開URLは変わらず、ライブラリ上の表示と検索対象だけが変わります
+- Markdownコピー：Dynalistなどへ `![](URL)` として貼り付け
+- 画像コピー：PNGに変換してクリップボードへ。Xなどへ画像を貼り付ける用途（アニメーションは静止画）
+- 静止画はWebP化、縦横比を維持して長辺2560px以内に縮小、EXIFを除去。透過を維持
+- アニメーションGIF／WebPは元ファイルを配信。変換・縮小・メタデータ除去は行わない
+- 原本はPCの `data/originals/YYYY-MM-DD/ID.ext` に非公開で保存
+- Cloudflare Access認証、JWT署名・issuer・audience・有効期限の検証、同一Originの書き込み制限
+
+## 認証：Cloudflare Access
+
+管理画面のログインはCloudflare Accessに任せます。アプリ独自のパスワード・ログインAPI・セッションCookieはありません。
+
+1. Cloudflare Zero TrustでSelf-hostedのAccessアプリケーションを作成し、管理画面の `upload.supurazako.com` 全体を対象にします（パスによる保護漏れを作らない）。
+2. Allowポリシーで自分のメールアドレスなど、利用者を限定します。Cloudflareアカウント、メールのワンタイムPIN、設定済みのGoogleなどのIdPを利用できます。
+3. チームドメインと、そのアプリのApplication Audience（AUD）Tagを確認します。
+4. `.env` に以下を設定します。これらは公開識別子であり、パスワードではありません。
+
+```dotenv
+AUTH_MODE=access
+APP_ORIGIN=https://upload.supurazako.com
+CF_ACCESS_TEAM_DOMAIN=https://YOUR_TEAM.cloudflareaccess.com
+CF_ACCESS_AUD=YOUR_APPLICATION_AUD_TAG
+```
+
+Accessが付ける `Cf-Access-Jwt-Assertion` をCloudflareの公開鍵（JWKS）で検証します。RS256署名・チームissuer・アプリaudience・期限を検証し、ヘッダーのメールアドレスだけでは認証しません。公開鍵はキャッシュし、鍵のローテーション時に更新します。設定不足では起動しません。トークンがない／無効な場合は管理画面・静的アセット・API・ローカル配信ファイルを401で拒否します。
+
+Accessは `img.supurazako.com` のR2画像には付けないでください。外部サービスから参照する画像は公開し、操作用ホストだけをAccessで保護します。ローカル保存モードの画像をAccess保護された管理画面ドメインから配信しても、外部サービスからは表示できません。
+
+ログアウトはCloudflareの `/cdn-cgi/access/logout` を利用します。認証期限が切れたらページを再読み込みして再認証してください。
+
+公式手順：[Access JWT検証](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/validating-json/)
+
+## 起動
+
+Node.js 24以降（node:sqliteを利用）。このPCではNode.js 26で検証しています。
+
+```bash
+cd ~/workspace/image-dock
+npm ci
+cp .env.example .env
+chmod 600 .env
+```
+
+Access・R2・Tunnelの設定を行ってから `npm start` で起動し、`https://upload.supurazako.com` を開きます。Cloudflare Access側でログインした後にライブラリが開きます。
+
+### localhostでの開発
+
+Accessを通さずローカル開発する場合だけ、`.env` に以下を明示します。
+
+```dotenv
+AUTH_MODE=local
+APP_ORIGIN=http://localhost:3080
+HOST=127.0.0.1
+STORAGE_MODE=local
+```
+
+`npm start` 後、`http://localhost:3080` を開きます。このモードにはログインはありません。loopbackのHTTP Origin・待受ホスト・接続元・Hostヘッダーを制限し、公開ホスト名でのリクエストは拒否します。公開運用では必ず `AUTH_MODE=access` に戻してください。Tunnel側でもlocalhostへHostを書き換えて開発モードを公開しないでください。
+
+既存のローカル画像URLはR2に切り替えるだけでは移行されません。
+
+## R2と独自ドメイン
+
+1. Cloudflare R2でStandardのバケットを作成。
+2. バケットのCustom Domainsに `img.supurazako.com` を接続。画像は公開されます。管理画面と画像のホスト名は分けてください。
+3. そのバケットだけにObject Read & Write権限を持つR2 APIトークンを作成。
+4. `.env` を設定。
+
+```dotenv
+STORAGE_MODE=r2
+R2_ENDPOINT=https://YOUR_ACCOUNT_ID.r2.cloudflarestorage.com
+R2_BUCKET=image-dock
+R2_ACCESS_KEY_ID=...
+R2_SECRET_ACCESS_KEY=...
+PUBLIC_BASE_URL=https://img.supurazako.com
+APP_ORIGIN=https://upload.supurazako.com
+```
+
+APIキーはPC側のみで使用し、ブラウザには送信しません。保存キーは8文字の英数字ID（例：`https://img.supurazako.com/Ab3dE9xK.webp`）で、アップロードごとに新しいURLになります。期限付き署名URLは使いません。ファイル名を変えても既存URLは変化しません。
+
+以前の日付＋UUIDのURLもR2上に残しているため、共有済みのリンクはそのまま使えます。ライブラリ内のURLだけを短い形式へ移行する場合は `node --env-file=.env scripts/shorten-r2-urls.js --apply` を実行します。
+
+### 画像コピー用のCORS
+
+URL共有・画像表示だけでなく「画像をコピー」を使う場合は、R2バケットのCORSを設定してください。`deploy/r2-cors.json` のホスト名を実際の管理画面に置き換えて、バケットのCORS policyへ設定します。カスタムドメインですでにキャッシュされた画像はパージが必要な場合があります。
+
+```json
+[
+  {
+    "AllowedOrigins": ["https://upload.supurazako.com"],
+    "AllowedMethods": ["GET", "HEAD"],
+    "AllowedHeaders": ["*"],
+    "MaxAgeSeconds": 3600
+  }
+]
+```
+
+ブラウザのクリップボードAPIはHTTPSまたはlocalhostで使えます。貼り付け先の対応によって挙動が異なります。Dynalistは「Display images inline」をオンにしてください。外部URLのプレビューは貼り付け先の仕様にも依存します。
+
+## Cloudflare Tunnel
+
+既存のTunnelを使うか、新しい名前付きTunnelを作り、Public hostnameを以下に設定します。
+
+- ホスト名：`upload.supurazako.com`
+- サービス：`http://127.0.0.1:3080`
+
+ローカル管理のTunnelを使う場合の設定例は `deploy/cloudflared.example.yml`。`deploy/cloudflared.yml` にコピーし、Tunnel ID・credentials-file・ホスト名を自分の値に置き換えてください。`deploy/cloudflared.yml` はGit対象外です。既存の設定を上書きせず、必要なingressだけ追加してください。`APP_ORIGIN` はブラウザで開くHTTPSのURLに完全一致させ、`AUTH_MODE=access` とAccessのチーム・AUDを設定してアプリを再起動します。
+
+サーバーは初期設定で127.0.0.1だけで待ち受けます。管理画面の認証はCloudflare Accessで行い、アプリ側でもJWTを検証します。画像用ドメインには認証を付けないでください。
+
+## 常駐
+
+`deploy/image-dock.service` を `~/.config/systemd/user/image-dock.service` にコピーし、Node.jsのパス・WorkingDirectoryが自分の環境に合うことを確認してから：
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now image-dock
+journalctl --user -u image-dock -f
+```
+
+ログアウト後も起動するにはユーザーのlinger設定が必要です。Tunnel側も別途常駐させます。このリポジトリでは既存のサービス・Tunnel設定を自動変更しません。
+
+## 設定・保存とバックアップ
+
+- `MAX_DIMENSION=2560`：静止画の最大辺（64〜16384）
+- `WEBP_QUALITY=85`：WebP画質（1〜100）。非可逆圧縮。スクリーンショットの文字など、用途に合わせて調整してください
+- 小さい画像は拡大しません。WebPが元画像より大きくなる場合もあります
+- 1枚20MB、入力4000万画素まで。同時アップロード処理は2件
+- `data/library.sqlite`：画像名、公開URL、元／配信サイズ、アップロード日時
+- `data/originals/`：加工前の原本。メタデータも含めてそのまま残るため非公開で保管
+- `data/images/`：ローカル保存モードの配信ファイル
+- `.env`：秘密情報。Git対象外。画像データもGit対象外
+
+`data/` 全体をバックアップしてください。稼働中のSQLiteはSQLite backup APIなどで整合性のあるバックアップを取るか、アプリを停止してからコピーします。R2への保存成功後にSQLiteへの記録が失敗した場合、履歴にないオブジェクトが残ることがあります。
+
+セッション期間や許可するユーザーはCloudflare Accessのアプリケーション・ポリシー側で管理します。
+
+R2モードでは画像本体をR2へ置くため、PC停止中も既存画像の参照は可能です。アップロード・履歴操作にはPCが必要です。
+
+## 検証
+
+```bash
+npm test
+npm audit --omit=dev
+```
+
+Accessで保護された画面・API・配信、Origin制限、画像形式の検証、WebP変換、原本保存、履歴の永続化をHTTP経由で確認します。JWTの署名・issuer・audience・期限・nbf・必須claimの拒否と、開発モードのloopback制限も検証します。実際のR2・DNS・Tunnel接続とブラウザのクリップボード動作は、それぞれの環境設定後に確認が必要です。
+
+## このPCで使用する公開先
+
+- 管理画面：`https://upload.supurazako.com`（Cloudflare Access必須）
+- 画像配信：`https://img.supurazako.com`（R2公開バケット）
+- 再利用するTunnel：`supurazako-local`（IDは `.env` の `CF_TUNNEL_ID`）
+- Tunnel専用のingress：`deploy/cloudflared.yml`（Git対象外。`deploy/cloudflared.example.yml` から作成）
+- 常駐設定：`deploy/image-dock-tunnel.service`
+
+AccessとR2が未設定の状態では公開用サービスを有効化しないでください。既存の `~/.cloudflared/config.yml` は書き換えず、上記の専用設定で管理画面ホストだけを配信します。同じTunnelを別の設定で同時起動するとルーティングが不整合になるため、このTunnelのコネクターは専用サービスから起動してください。
+
+### Cloudflare設定の進捗
+
+管理画面用Accessアプリと、Cloudflareアカウント（またはメールのワンタイムPIN）でログインできる再利用ポリシーを作成済みです。CloudflareのリソースIDは `.env` に、設定の記録はローカルの `data/cloudflare-state.json` に保存しています。どちらもGit対象外です。
+
+R2バケット `image-dock`、画像用カスタムドメイン、CORS、管理画面用DNSルートを設定済みです。`image-dock.service` と `image-dock-tunnel.service` はユーザーsystemdで自動起動を有効にして稼働しています。lingerも有効です。現在の `.env` は `AUTH_MODE=access`、`STORAGE_MODE=r2` です。
+
+管理画面のAccessログインへの転送と、直接アクセスの認証拒否を確認済み。隔離した試験用HTTPリスナーから実際のR2へ画像をアップロードし、公開ドメインからWebPを取得・復号、CORS応答も確認しました。Cloudflareのブラウザログイン後の一連の操作は、本人による確認が必要です。ライブラリに「接続確認.png」という試験画像を1枚登録しています。
+
+現在のS3認証情報は設定用APIトークンから公式の方法で導出しています。そのトークンを失効・更新する場合は、先にアプリのS3認証情報も差し替えてください。認証情報は `.env` だけに保存し、Gitには含めていません。
+
+## デザイン
+
+AppleのHuman Interface Guidelinesの[レイアウト](https://developer.apple.com/design/human-interface-guidelines/layout)、[タイポグラフィ](https://developer.apple.com/design/human-interface-guidelines/typography)、[色](https://developer.apple.com/design/human-interface-guidelines/color)、[マテリアル](https://developer.apple.com/design/human-interface-guidelines/materials)を参考にしています。
+
+ライブラリを中心に、サイドバー、検索・追加ツールバー、画像グリッドを配置。システムフォント、明確な文字階層、ニュートラルな背景、主要操作だけの青色を使用します。補助のコピー形式はメニューにまとめ、ダークモード・狭い画面・キーボード操作・動きの低減にも対応しています。ネイティブのLiquid Glassを再現するものではなく、Web上で控えめな半透明ツールバーを使っています。

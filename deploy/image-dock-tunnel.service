@@ -1,0 +1,13 @@
+[Unit]
+Description=Image Dock existing Cloudflare Tunnel
+After=network-online.target image-dock.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/cloudflared --no-autoupdate tunnel --config %h/workspace/image-dock/deploy/cloudflared.yml run
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,8 @@
+# Copy this file to deploy/cloudflared.yml and replace the example values.
+# deploy/cloudflared.yml is ignored by Git because it identifies your tunnel.
+tunnel: YOUR_TUNNEL_ID
+credentials-file: /home/YOUR_USER/.cloudflared/YOUR_TUNNEL_ID.json
+ingress:
+  - hostname: upload.example.com
+    service: http://127.0.0.1:3080
+  - service: http_status:404

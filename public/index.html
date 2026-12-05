@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Image Dock</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <svg class="icon-definitions" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><defs>
+    <symbol id="icon-library" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="17" height="17" rx="4"/><path d="m4 16 5-5 4 4 3-3 4 4"/><circle cx="15.5" cy="8.5" r="1.5"/></symbol>
+    <symbol id="icon-upload" viewBox="0 0 24 24"><path d="M12 15V3m-4 4 4-4 4 4M4 13v6a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-6"/></symbol>
+    <symbol id="icon-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5"/></symbol>
+    <symbol id="icon-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="icon-link" viewBox="0 0 24 24"><path d="m10 14 4-4m-5-2 2-2a4.25 4.25 0 0 1 6 6l-2 2m-6-4-2 2a4.25 4.25 0 0 0 6 6l2-2"/></symbol>
+  </defs></svg>
+  <aside class="sidebar" aria-label="ライブラリナビゲーション">
+    <a href="/" class="brand"><span class="app-icon"><svg class="icon"><use href="#icon-library"/></svg></span>Image Dock</a>
+    <p class="sidebar-label">ライブラリ</p>
+    <a class="nav-item selected" href="#library" aria-current="page"><svg class="icon"><use href="#icon-library"/></svg>すべての画像</a>
+    <div class="sidebar-bottom"><p>あなたの画像に、<br>ずっと使えるリンクを。</p><a id="logout" href="/cdn-cgi/access/logout" hidden>ログアウト</a></div>
+  </aside>
+  <div class="app-content">
+    <header class="toolbar"><span class="toolbar-title">ライブラリ</span><div class="toolbar-actions"><label class="search-field"><svg class="icon" aria-hidden="true"><use href="#icon-search"/></svg><input id="search" type="search" aria-label="読み込み済みの画像を検索" placeholder="画像を検索"></label><button id="add-files" class="primary" type="button"><svg class="icon" aria-hidden="true"><use href="#icon-plus"/></svg><span>追加</span></button></div></header>
+    <main id="library">
+      <section id="auth-message" class="message-panel" hidden><h1>もう一度、ログイン。</h1><p>認証の有効期限が切れました。ログインして続きをどうぞ。</p><a class="primary" href="/">ログインする</a></section>
+      <section id="workspace" hidden>
+        <div class="page-heading"><div><h1>ライブラリ</h1><p>撮った画像を、いつもの場所へ。</p></div><span id="mode" class="storage-label"></span></div>
+        <div id="dropzone" tabindex="0" role="button" aria-label="画像を選択してアップロード" aria-busy="false">
+          <svg class="upload-symbol" aria-hidden="true"><use href="#icon-upload"/></svg>
+          <h2>画像を追加</h2><p>ここにドロップ、または<span id="paste-hint">⌘V</span>で貼り付け。</p>
+          <span class="choose">ファイルを選択</span><small>PNG、JPEG、WebP、GIF · 1枚20MBまで</small>
+        </div>
+        <input id="files" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
+        <div class="library-heading"><h2>すべての画像 <span id="count"></span></h2><span class="sort-label">追加した順</span></div>
+        <div id="empty" class="empty-state" hidden><svg class="empty-symbol" aria-hidden="true"><use href="#icon-library"/></svg><h3 id="empty-title">最初の1枚を追加しましょう</h3><p id="empty-description">画像を貼り付けると、ここに並びます。</p></div>
+        <div id="gallery" aria-label="画像一覧"></div>
+        <button id="more" class="secondary" hidden>さらに読み込む</button>
+        <footer><svg class="icon" aria-hidden="true"><use href="#icon-link"/></svg><span>リンクをコピーして、どこへでも。</span><span class="footer-tip">静止画はWebPに最適化。原本も保存します。</span></footer>
+      </section>
+      <p id="status" role="status" aria-live="polite"></p>
+    </main>
+  </div>
+  <dialog id="rename-dialog" class="rename-dialog" aria-labelledby="rename-title">
+    <form id="rename-form">
+      <h2 id="rename-title">画像名を変更</h2>
+      <p class="rename-description">URLは変わりません。ライブラリ上の表示と検索対象だけが変わります。</p>
+      <label for="rename-input">画像名</label>
+      <input id="rename-input" name="name" type="text" maxlength="200" required autocomplete="off" spellcheck="false">
+      <p id="rename-error" class="form-error" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button id="rename-cancel" class="secondary" type="button">キャンセル</button>
+        <button id="rename-save" class="primary" type="submit">保存</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>
