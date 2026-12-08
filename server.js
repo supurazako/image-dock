@@ -1,15 +1,20 @@
 import http from 'node:http';
 import { randomBytes } from 'node:crypto';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import { createReadStream, createWriteStream } from 'node:fs';
+import { mkdir, readFile, writeFile, mkdtemp, stat, rm } from 'node:fs/promises';
+import { pipeline } from 'node:stream/promises';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import sharp from 'sharp';
 import { createAuth } from './auth.js';
-import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3';
+import { S3Client, PutObjectCommand, HeadObjectCommand, GetObjectCommand, DeleteObjectCommand } from '@aws-sdk/client-s3';
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 
 const root = dirname(fileURLToPath(import.meta.url));
 const types = { png: 'image/png', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif' };
+const videoTypes = { mp4: 'video/mp4', m4v: 'video/mp4', mov: 'video/quicktime', webm: 'video/webm', mkv: 'video/x-matroska', avi: 'video/x-msvideo', mpeg: 'video/mpeg', mpg: 'video/mpeg', '3gp': 'video/3gpp', ts: 'video/mp2t', m2ts: 'video/mp2t', ogv: 'video/ogg' };
 const fail = (status, message) => Object.assign(new Error(message), { status });
 const idAlphabet = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
 export function shortId(length = 8) {
@@ -30,6 +35,12 @@ export async function createApp(env = process.env, { accessKeySet } = {}) {
   await mkdir(resolve(data, 'images'), { recursive: true });
   const db = new DatabaseSync(resolve(data, 'library.sqlite'));
   db.exec('CREATE TABLE IF NOT EXISTS images (id TEXT PRIMARY KEY, name TEXT NOT NULL, url TEXT NOT NULL, bytes INTEGER NOT NULL, created TEXT NOT NULL)');
+  db.exec(`CREATE TABLE IF NOT EXISTS videos (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, status TEXT NOT NULL,
+    original_key TEXT, stored_key TEXT, bytes INTEGER NOT NULL DEFAULT 0,
+    original_bytes INTEGER NOT NULL DEFAULT 0, content_type TEXT,
+    duration REAL, error TEXT, created TEXT NOT NULL, updated TEXT NOT NULL
+  )`);
   const mode = env.STORAGE_MODE || 'local';
   if (!['local', 'r2'].includes(mode)) throw new Error('Invalid STORAGE_MODE');
   let s3;
@@ -42,6 +53,9 @@ export async function createApp(env = process.env, { accessKeySet } = {}) {
     if (publicBase.protocol !== 'https:' || publicBase.search || publicBase.hash) throw new Error('PUBLIC_BASE_URL must be an HTTPS base URL');
     s3 = new S3Client({ endpoint: env.R2_ENDPOINT, region: 'auto', credentials: { accessKeyId: env.R2_ACCESS_KEY_ID, secretAccessKey: env.R2_SECRET_ACCESS_KEY } });
   }
+  const videoBucket = env.R2_VIDEO_BUCKET || 'video-dock';
+  const maxVideoBytes = Number(env.MAX_VIDEO_BYTES || 2 * 1024 ** 3);
+  if (!Number.isSafeInteger(maxVideoBytes) || maxVideoBytes < 1 || maxVideoBytes > 5 * 1024 ** 3) throw new Error('Invalid MAX_VIDEO_BYTES');
   const maxDimension = Number(env.MAX_DIMENSION || 2560);
   const quality = Number(env.WEBP_QUALITY || 85);
   if (!Number.isInteger(maxDimension) || maxDimension < 64 || maxDimension > 16384 || !Number.isInteger(quality) || quality < 1 || quality > 100) throw new Error('Invalid image optimization settings');
@@ -57,10 +71,118 @@ export async function createApp(env = process.env, { accessKeySet } = {}) {
     }
     return Buffer.concat(chunks);
   }
+  const videoQueue = [];
+  let videoBusy = false;
+  let videoChild = null;
+  const ffmpegPath = env.FFMPEG_PATH || 'ffmpeg';
+  const ffprobePath = env.FFPROBE_PATH || 'ffprobe';
+
+  const publicVideo = row => ({ id: row.id, name: row.name, status: row.status, bytes: row.bytes, original_bytes: row.original_bytes, duration: row.duration, error: row.error, created: row.created, updated: row.updated });
+
+  function runProcess(command, args) {
+    return new Promise((resolveProcess, rejectProcess) => {
+      const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+      videoChild = child;
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', chunk => { stdout += chunk; if (stdout.length > 1_000_000) stdout = stdout.slice(-1_000_000); });
+      child.stderr.on('data', chunk => { stderr += chunk; if (stderr.length > 200_000) stderr = stderr.slice(-200_000); });
+      child.on('error', error => { if (videoChild === child) videoChild = null; rejectProcess(error); });
+      child.on('close', code => {
+        if (videoChild === child) videoChild = null;
+        if (code === 0) resolveProcess({ stdout, stderr });
+        else rejectProcess(Object.assign(new Error(`${command} exited with ${code}`), { stderr, code }));
+      });
+    });
+  }
+
+  async function downloadObject(key, destination) {
+    const result = await s3.send(new GetObjectCommand({ Bucket: videoBucket, Key: key }));
+    if (!result.Body) throw new Error('Empty R2 object');
+    await pipeline(result.Body, createWriteStream(destination));
+  }
+
+  function videoDownloadName(name) {
+    const base = name.replace(/\.[^./\\]+$/, '').split(/[\\/]/).pop() || 'video';
+    return `${base}.mp4`;
+  }
+
+  function videoContentDisposition(name) {
+    const filename = videoDownloadName(name);
+    const fallback = filename.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_') || 'video.mp4';
+    return `attachment; filename="${fallback}"; filename*=UTF-8''${encodeURIComponent(filename).replace(/'/g, '%27')}`;
+  }
+
+  async function processVideo(id) {
+    const row = db.prepare('SELECT * FROM videos WHERE id = ?').get(id);
+    if (!row || !row.original_key || row.status === 'processing' || row.status === 'ready') return;
+    db.prepare("UPDATE videos SET status = 'processing', error = NULL, updated = ? WHERE id = ?").run(new Date().toISOString(), id);
+    let work;
+    try {
+      work = await mkdtemp(resolve(data, 'video-work-'));
+      const extension = row.original_key.split('.').pop() || 'video';
+      const input = resolve(work, `source.${extension}`);
+      const output = resolve(work, 'output.mp4');
+      await downloadObject(row.original_key, input);
+      const probe = await runProcess(ffprobePath, ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=codec_type', '-of', 'csv=p=0', input]);
+      if (!probe.stdout.trim()) throw new Error('No video stream');
+      let duration = null;
+      try {
+        const result = await runProcess(ffprobePath, ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=nw=1:nk=1', input]);
+        const parsed = Number.parseFloat(result.stdout.trim());
+        if (Number.isFinite(parsed) && parsed > 0) duration = parsed;
+      } catch {}
+      await runProcess(ffmpegPath, [
+        '-hide_banner', '-loglevel', 'error', '-y', '-i', input,
+        '-map', '0:v:0', '-map', '0:a?', '-map_metadata', '-1',
+        '-vf', "scale='min(1920,iw)':'min(1920,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+        '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p',
+        '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', output,
+      ]);
+      const size = (await stat(output)).size;
+      const storedKey = `videos/${id}.mp4`;
+      await s3.send(new PutObjectCommand({
+        Bucket: videoBucket, Key: storedKey, Body: createReadStream(output), ContentLength: size,
+        ContentType: 'video/mp4', ContentDisposition: videoContentDisposition(row.name), CacheControl: 'private, max-age=0',
+      }));
+      try { await s3.send(new DeleteObjectCommand({ Bucket: videoBucket, Key: row.original_key })); }
+      catch (error) { console.error('Could not remove original video:', id, error.name); }
+      db.prepare("UPDATE videos SET status = 'ready', stored_key = ?, bytes = ?, duration = ?, error = NULL, updated = ? WHERE id = ?").run(storedKey, size, duration, new Date().toISOString(), id);
+    } catch (error) {
+      console.error('Video processing failed:', id, error.code || error.name, (error.stderr || '').slice(-600));
+      db.prepare("UPDATE videos SET status = 'failed', error = ?, updated = ? WHERE id = ?").run('動画を変換できませんでした。形式を確認して再試行してください。', new Date().toISOString(), id);
+    } finally {
+      if (work) await rm(work, { recursive: true, force: true });
+    }
+  }
+
+  async function pumpVideos() {
+    if (videoBusy) return;
+    videoBusy = true;
+    try {
+      while (videoQueue.length) {
+        try { await processVideo(videoQueue.shift()); }
+        catch (error) { console.error('Video queue failed:', error.name); }
+      }
+    } finally {
+      videoBusy = false;
+      if (videoQueue.length) void pumpVideos();
+    }
+  }
+
+  function enqueueVideo(id) {
+    if (!videoQueue.includes(id)) videoQueue.push(id);
+    void pumpVideos();
+  }
+
+  if (s3) {
+    db.prepare("UPDATE videos SET status = 'failed', error = ?, updated = ? WHERE status = 'processing'").run('サーバー再起動により変換が中断されました。再試行してください。', new Date().toISOString());
+    for (const row of db.prepare("SELECT id FROM videos WHERE status = 'queued'").all()) enqueueVideo(row.id);
+  }
   const server = http.createServer(async (req, res) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
-    res.setHeader('Content-Security-Policy', `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' https: blob:; connect-src 'self' ${publicBase ? publicBase.origin : ''}; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`);
+    res.setHeader('Content-Security-Policy', `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' https: blob:; connect-src 'self' ${publicBase ? publicBase.origin : ''} ${s3 ? new URL(env.R2_ENDPOINT).origin : ''} ${s3 ? `https://${videoBucket}.${new URL(env.R2_ENDPOINT).host}` : ''}; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`);
     res.setHeader('Cache-Control', 'no-store');
     const json = (status, value) => { res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(value)); };
     try {
@@ -129,6 +251,83 @@ export async function createApp(env = process.env, { accessKeySet } = {}) {
           db.prepare('UPDATE images SET name = ? WHERE id = ?').run(name, rename[1]);
           return json(200, { ...existing, name });
         }
+        if (path === '/api/videos' && req.method === 'GET') {
+          const url = new URL(req.url, origin);
+          const offset = Math.max(0, Math.min(1_000_000, Number.parseInt(url.searchParams.get('offset') || '0') || 0));
+          const videos = s3 ? db.prepare('SELECT * FROM videos ORDER BY created DESC, id DESC LIMIT 60 OFFSET ?').all(offset).map(publicVideo) : [];
+          return json(200, { mode, authMode: auth.mode, maxBytes: s3 ? maxVideoBytes : 0, videos });
+        }
+        if (path === '/api/videos/presign' && req.method === 'POST') {
+          if (!s3) throw fail(501, '動画はR2モードで利用できます。');
+          const payload = await body(req, 4 * 1024, 'リクエストが大きすぎます。');
+          let input;
+          try { input = JSON.parse(payload.toString('utf8')); }
+          catch { throw fail(400, 'JSONの形式を確認してください。'); }
+          const name = typeof input?.name === 'string' ? input.name.trim() : '';
+          if (!name || name.length > 200) throw fail(400, 'ファイル名は1〜200文字で入力してください。');
+          const size = Number(input.size);
+          if (!Number.isSafeInteger(size) || size <= 0) throw fail(400, 'ファイルサイズを確認できません。');
+          if (size > maxVideoBytes) throw fail(413, `動画は${Math.floor(maxVideoBytes / 1024 / 1024)}MBまでです。`);
+          const extension = name.includes('.') ? name.split('.').pop().toLowerCase() : '';
+          if (!Object.hasOwn(videoTypes, extension)) throw fail(415, 'MP4・MOV・WebM・MKVなどの動画を選んでください。');
+          const contentType = typeof input.type === 'string' && /^video\//.test(input.type) ? input.type : videoTypes[extension];
+          let id = shortId();
+          while (db.prepare('SELECT 1 FROM videos WHERE id = ?').get(id)) id = shortId();
+          const originalKey = `incoming/${id}.${extension}`;
+          const uploadUrl = await getSignedUrl(s3, new PutObjectCommand({ Bucket: videoBucket, Key: originalKey, ContentType: contentType }), { expiresIn: 3600 });
+          const now = new Date().toISOString();
+          db.prepare('INSERT INTO videos (id, name, status, original_key, original_bytes, content_type, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(id, name, 'uploading', originalKey, size, contentType, now, now);
+          return json(201, { id, uploadUrl, contentType, expiresIn: 3600 });
+        }
+        const videoAction = path.match(/^\/api\/videos\/([0-9A-Za-z-]{1,64})\/(complete|retry|download)$/);
+        if (videoAction) {
+          if (!s3) throw fail(501, '動画はR2モードで利用できます。');
+          const [, id, action] = videoAction;
+          const row = db.prepare('SELECT * FROM videos WHERE id = ?').get(id);
+          if (!row) throw fail(404, '動画が見つかりません。');
+          if (action === 'download' && ['GET', 'HEAD'].includes(req.method)) {
+            if (row.status !== 'ready' || !row.stored_key) throw fail(409, '動画の変換が完了していません。');
+            const url = await getSignedUrl(s3, new GetObjectCommand({ Bucket: videoBucket, Key: row.stored_key }), { expiresIn: 300 });
+            res.writeHead(302, { Location: url, 'Cache-Control': 'no-store' });
+            return res.end();
+          }
+          if (action === 'complete' && req.method === 'POST') {
+            if (row.status === 'ready') return json(200, publicVideo(row));
+            if (row.status === 'queued' || row.status === 'processing') return json(202, publicVideo(row));
+            if (row.status !== 'uploading') throw fail(409, 'この動画はアップロード待ちではありません。');
+            let head;
+            try { head = await s3.send(new HeadObjectCommand({ Bucket: videoBucket, Key: row.original_key })); }
+            catch { throw fail(409, 'アップロードを確認できませんでした。もう一度お試しください。'); }
+            db.prepare("UPDATE videos SET status = 'queued', original_bytes = ?, error = NULL, updated = ? WHERE id = ?").run(head.ContentLength ?? row.original_bytes, new Date().toISOString(), id);
+            enqueueVideo(id);
+            return json(202, publicVideo(db.prepare('SELECT * FROM videos WHERE id = ?').get(id)));
+          }
+          if (action === 'retry' && req.method === 'POST') {
+            if (row.status !== 'failed') throw fail(409, '再試行できる状態ではありません。');
+            if (!row.original_key) throw fail(409, '元の動画が残っていません。');
+            try { await s3.send(new HeadObjectCommand({ Bucket: videoBucket, Key: row.original_key })); }
+            catch { throw fail(409, '元の動画が見つかりません。削除して再度アップロードしてください。'); }
+            db.prepare("UPDATE videos SET status = 'queued', error = NULL, updated = ? WHERE id = ?").run(new Date().toISOString(), id);
+            enqueueVideo(id);
+            return json(202, publicVideo(db.prepare('SELECT * FROM videos WHERE id = ?').get(id)));
+          }
+          throw fail(404, '見つかりません。');
+        }
+        const videoDelete = path.match(/^\/api\/videos\/([0-9A-Za-z-]{1,64})$/);
+        if (videoDelete && req.method === 'DELETE') {
+          if (!s3) throw fail(501, '動画はR2モードで利用できます。');
+          const row = db.prepare('SELECT * FROM videos WHERE id = ?').get(videoDelete[1]);
+          if (!row) throw fail(404, '動画が見つかりません。');
+          if (row.status === 'processing') throw fail(409, '変換中は削除できません。完了後にもう一度お試しください。');
+          const queueIndex = videoQueue.indexOf(row.id);
+          if (queueIndex !== -1) videoQueue.splice(queueIndex, 1);
+          for (const key of [row.original_key, row.stored_key].filter(Boolean)) {
+            try { await s3.send(new DeleteObjectCommand({ Bucket: videoBucket, Key: key })); }
+            catch (error) { console.error('Could not delete video object:', row.id, error.name); }
+          }
+          db.prepare('DELETE FROM videos WHERE id = ?').run(row.id);
+          return json(200, { ok: true });
+        }
         throw fail(404, '見つかりません。');
       }
       if (!['GET', 'HEAD'].includes(req.method)) throw fail(405, 'Method not allowed');
@@ -137,7 +336,14 @@ export async function createApp(env = process.env, { accessKeySet } = {}) {
         res.writeHead(200, { 'Content-Type': path.endsWith('.jpg') ? types.jpeg : types[path.split('.').at(-1)], 'Cache-Control': 'public, max-age=31536000, immutable' });
         return res.end(req.method === 'HEAD' ? undefined : file);
       }
-      const assets = { '/': ['index.html', 'text/html; charset=utf-8'], '/app.js': ['app.js', 'text/javascript; charset=utf-8'], '/style.css': ['style.css', 'text/css; charset=utf-8'] };
+      const assets = {
+        '/': ['index.html', 'text/html; charset=utf-8'],
+        '/videos': ['videos.html', 'text/html; charset=utf-8'],
+        '/videos/': ['videos.html', 'text/html; charset=utf-8'],
+        '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
+        '/videos.js': ['videos.js', 'text/javascript; charset=utf-8'],
+        '/style.css': ['style.css', 'text/css; charset=utf-8'],
+      };
       if (!assets[path]) throw fail(404, '見つかりません。');
       const [file, type] = assets[path];
       res.writeHead(200, { 'Content-Type': type });
@@ -150,7 +356,7 @@ export async function createApp(env = process.env, { accessKeySet } = {}) {
     }
   });
   server.requestTimeout = 120_000;
-  server.on('close', () => { db.close(); s3?.destroy(); });
+  server.on('close', () => { if (videoChild) videoChild.kill('SIGTERM'); db.close(); s3?.destroy(); });
   return server;
 }
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

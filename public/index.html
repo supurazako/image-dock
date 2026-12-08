@@ -11,6 +11,7 @@
 <body>
   <svg class="icon-definitions" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><defs>
     <symbol id="icon-library" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="17" height="17" rx="4"/><path d="m4 16 5-5 4 4 3-3 4 4"/><circle cx="15.5" cy="8.5" r="1.5"/></symbol>
+    <symbol id="icon-video" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="14" rx="3"/><path d="m10 9 4.5 3L10 15z"/></symbol>
     <symbol id="icon-upload" viewBox="0 0 24 24"><path d="M12 15V3m-4 4 4-4 4 4M4 13v6a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-6"/></symbol>
     <symbol id="icon-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5"/></symbol>
     <symbol id="icon-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
@@ -19,7 +20,8 @@
   <aside class="sidebar" aria-label="ライブラリナビゲーション">
     <a href="/" class="brand"><span class="app-icon"><svg class="icon"><use href="#icon-library"/></svg></span>Image Dock</a>
     <p class="sidebar-label">ライブラリ</p>
-    <a class="nav-item selected" href="#library" aria-current="page"><svg class="icon"><use href="#icon-library"/></svg>すべての画像</a>
+    <a class="nav-item selected" href="/" aria-current="page" aria-label="すべての画像"><svg class="icon"><use href="#icon-library"/></svg>すべての画像</a>
+    <a class="nav-item" href="/videos" aria-label="動画"><svg class="icon"><use href="#icon-video"/></svg>動画</a>
     <div class="sidebar-bottom"><p>あなたの画像に、<br>ずっと使えるリンクを。</p><a id="logout" href="/cdn-cgi/access/logout" hidden>ログアウト</a></div>
   </aside>
   <div class="app-content">

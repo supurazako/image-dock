@@ -1,0 +1,1 @@
+[{"AllowedOrigins":["https://upload.example.com"],"AllowedMethods":["PUT","GET","HEAD"],"AllowedHeaders":["Content-Type"],"ExposeHeaders":["ETag"],"MaxAgeSeconds":3600}]

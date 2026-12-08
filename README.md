@@ -1,6 +1,6 @@
 # Image Dock
 
-自分の画像を、自分のURLで。ブラウザから貼り付け・ドラッグ＆ドロップでアップロードする個人用画像ライブラリです。
+自分の画像と動画のための個人用ライブラリです。画像は共有用の公開URL、動画は保存・ダウンロード用の非公開ページで管理します。
 
 - URLコピー：Discordなどでリンクを共有
 - アップロード後に画像名を変更可能。公開URLは変わらず、ライブラリ上の表示と検索対象だけが変わります
@@ -9,6 +9,8 @@
 - 静止画はWebP化、縦横比を維持して長辺2560px以内に縮小、EXIFを除去。透過を維持
 - アニメーションGIF／WebPは元ファイルを配信。変換・縮小・メタデータ除去は行わない
 - 原本はPCの `data/originals/YYYY-MM-DD/ID.ext` に非公開で保存
+- 動画は `/videos` の別ページ。非公開R2バケットへ保存し、MP4（H.264）に変換。元ファイルは変換後に削除
+- 動画はブラウザからR2へ直接アップロードし、ダウンロードは期限付きURL。Tunnelの100MB制限を通らない
 - Cloudflare Access認証、JWT署名・issuer・audience・有効期限の検証、同一Originの書き込み制限
 
 ## 認証：Cloudflare Access
@@ -37,7 +39,7 @@ Accessは `img.supurazako.com` のR2画像には付けないでください。�
 
 ## 起動
 
-Node.js 24以降（node:sqliteを利用）。このPCではNode.js 26で検証しています。
+Node.js 24以降（node:sqliteを利用）。このPCではNode.js 26で検証しています。動画機能には `ffmpeg` と `ffprobe` も必要です。
 
 ```bash
 cd ~/workspace/image-dock
@@ -65,19 +67,23 @@ STORAGE_MODE=local
 
 ## R2と独自ドメイン
 
-1. Cloudflare R2でStandardのバケットを作成。
-2. バケットのCustom Domainsに `img.supurazako.com` を接続。画像は公開されます。管理画面と画像のホスト名は分けてください。
-3. そのバケットだけにObject Read & Write権限を持つR2 APIトークンを作成。
+1. Cloudflare R2でStandardのバケットを2つ作成します。
+   - `image-dock`：画像用。公開カスタムドメインを接続
+   - `video-dock`：動画用。非公開のまま、公開ドメインは接続しない
+2. `image-dock` のCustom Domainsに `img.supurazako.com` を接続。管理画面と画像のホスト名は分けてください。
+3. 両方のバケットにObject Read & WriteできるR2 APIトークンを作成します。
 4. `.env` を設定。
 
 ```dotenv
 STORAGE_MODE=r2
 R2_ENDPOINT=https://YOUR_ACCOUNT_ID.r2.cloudflarestorage.com
 R2_BUCKET=image-dock
+R2_VIDEO_BUCKET=video-dock
 R2_ACCESS_KEY_ID=...
 R2_SECRET_ACCESS_KEY=...
 PUBLIC_BASE_URL=https://img.supurazako.com
 APP_ORIGIN=https://upload.supurazako.com
+MAX_VIDEO_BYTES=2147483648
 ```
 
 APIキーはPC側のみで使用し、ブラウザには送信しません。保存キーは8文字の英数字ID（例：`https://img.supurazako.com/Ab3dE9xK.webp`）で、アップロードごとに新しいURLになります。期限付き署名URLは使いません。ファイル名を変えても既存URLは変化しません。
@@ -101,6 +107,37 @@ URL共有・画像表示だけでなく「画像をコピー」を使う場合�
 
 ブラウザのクリップボードAPIはHTTPSまたはlocalhostで使えます。貼り付け先の対応によって挙動が異なります。Dynalistは「Display images inline」をオンにしてください。外部URLのプレビューは貼り付け先の仕様にも依存します。
 
+### 動画用のCORS
+
+`video-dock` バケットには、管理画面から直接PUTできるCORSを設定します。`deploy/r2-video-cors.json` のホスト名を実際の管理画面に置き換えてください。
+
+```json
+[
+  {
+    "AllowedOrigins": ["https://upload.supurazako.com"],
+    "AllowedMethods": ["PUT", "GET", "HEAD"],
+    "AllowedHeaders": ["Content-Type"],
+    "ExposeHeaders": ["ETag"],
+    "MaxAgeSeconds": 3600
+  }
+]
+```
+
+## 動画
+
+`/videos` ページで動画をアップロードし、一覧からダウンロードできます。共有URLは発行せず、`video-dock` の非公開バケットに保存します。
+
+1. `ffmpeg` と `ffprobe` をPCにインストールします。
+2. `video-dock` バケットを作成し、公開アクセスとカスタムドメインを有効にしない。
+3. `deploy/r2-video-cors.json` のCORSを設定。
+4. `.env` の `R2_VIDEO_BUCKET=video-dock` と `MAX_VIDEO_BYTES` を設定。
+
+アップロードはブラウザからR2へ**presigned PUTで直接**送信します。Tunnelを経由しないため、Cloudflareの100MBリクエスト上限を受けません。アップロード完了後、サーバーが原本をR2から取得し、MP4（H.264／AAC、長辺1920px、CRF 23）に変換します。**変換版だけを保存し、元ファイルは変換成功後に削除します。** 変換に失敗した場合は原本を残すので、一覧の「再試行」からやり直せます。動画を削除すると、原本と変換版の両方をR2から削除します。
+
+ダウンロードはAccess認証を通したうえで、5分間有効なpresigned URLへリダイレクトします。バケット自体は非公開なので、URLを知っているだけでは一覧できません。
+
+変換中の一時ファイルは `data/video-work-*` に置かれ、完了時に自動削除されます。`MAX_VIDEO_BYTES` の初期値は2GBです。
+
 ## Cloudflare Tunnel
 
 既存のTunnelを使うか、新しい名前付きTunnelを作り、Public hostnameを以下に設定します。
@@ -110,7 +147,7 @@ URL共有・画像表示だけでなく「画像をコピー」を使う場合�
 
 ローカル管理のTunnelを使う場合の設定例は `deploy/cloudflared.example.yml`。`deploy/cloudflared.yml` にコピーし、Tunnel ID・credentials-file・ホスト名を自分の値に置き換えてください。`deploy/cloudflared.yml` はGit対象外です。既存の設定を上書きせず、必要なingressだけ追加してください。`APP_ORIGIN` はブラウザで開くHTTPSのURLに完全一致させ、`AUTH_MODE=access` とAccessのチーム・AUDを設定してアプリを再起動します。
 
-サーバーは初期設定で127.0.0.1だけで待ち受けます。管理画面の認証はCloudflare Accessで行い、アプリ側でもJWTを検証します。画像用ドメインには認証を付けないでください。
+サーバーは初期設定で127.0.0.1だけで待ち受けます。管理画面の認証はCloudflare Accessで行い、アプリ側でもJWTを検証します。画像用ドメインには認証を付けないでください。動画用バケットには公開ドメインを付けず、presigned URLだけを使います。
 
 ## 常駐
 
@@ -130,16 +167,19 @@ journalctl --user -u image-dock -f
 - `WEBP_QUALITY=85`：WebP画質（1〜100）。非可逆圧縮。スクリーンショットの文字など、用途に合わせて調整してください
 - 小さい画像は拡大しません。WebPが元画像より大きくなる場合もあります
 - 1枚20MB、入力4000万画素まで。同時アップロード処理は2件
-- `data/library.sqlite`：画像名、公開URL、元／配信サイズ、アップロード日時
-- `data/originals/`：加工前の原本。メタデータも含めてそのまま残るため非公開で保管
+- `MAX_VIDEO_BYTES=2147483648`：動画1本の上限（初期値2GB、最大5GB）
+- `R2_VIDEO_BUCKET=video-dock`：動画用の非公開R2バケット
+- `data/library.sqlite`：画像名・公開URL、動画名・変換状態・サイズ・日時
+- `data/originals/`：画像の加工前原本。メタデータも含めてそのまま残るため非公開で保管
 - `data/images/`：ローカル保存モードの配信ファイル
-- `.env`：秘密情報。Git対象外。画像データもGit対象外
+- `data/video-work-*`：動画変換中の一時ディレクトリ。完了時に自動削除
+- `.env`：秘密情報。Git対象外。画像・動画データもGit対象外
 
 `data/` 全体をバックアップしてください。稼働中のSQLiteはSQLite backup APIなどで整合性のあるバックアップを取るか、アプリを停止してからコピーします。R2への保存成功後にSQLiteへの記録が失敗した場合、履歴にないオブジェクトが残ることがあります。
 
 セッション期間や許可するユーザーはCloudflare Accessのアプリケーション・ポリシー側で管理します。
 
-R2モードでは画像本体をR2へ置くため、PC停止中も既存画像の参照は可能です。アップロード・履歴操作にはPCが必要です。
+R2モードでは画像本体をR2へ置くため、PC停止中も既存画像の参照は可能です。動画のダウンロードはpresigned URLの発行が必要なため、PCが起動している必要があります。アップロード・履歴操作にはPCが必要です。
 
 ## 検証
 
@@ -148,12 +188,14 @@ npm test
 npm audit --omit=dev
 ```
 
-Accessで保護された画面・API・配信、Origin制限、画像形式の検証、WebP変換、原本保存、履歴の永続化をHTTP経由で確認します。JWTの署名・issuer・audience・期限・nbf・必須claimの拒否と、開発モードのloopback制限も検証します。実際のR2・DNS・Tunnel接続とブラウザのクリップボード動作は、それぞれの環境設定後に確認が必要です。
+Accessで保護された画面・API・配信、Origin制限、画像形式の検証、WebP変換、原本保存、履歴の永続化、動画のpresign入力検証とCSPをHTTP経由で確認します。JWTの署名・issuer・audience・期限・nbf・必須claimの拒否と、開発モードのloopback制限も検証します。動画は実際のR2でアップロード・MP4変換・ダウンロード・原本削除まで確認済みです。DNS・Tunnel接続とブラウザのクリップボード動作は、それぞれの環境設定後に確認が必要です。
 
 ## このPCで使用する公開先
 
 - 管理画面：`https://upload.supurazako.com`（Cloudflare Access必須）
+- 動画ページ：`https://upload.supurazako.com/videos`（Cloudflare Access必須）
 - 画像配信：`https://img.supurazako.com`（R2公開バケット）
+- 動画保存：`video-dock`（R2非公開バケット。公開ドメインなし）
 - 再利用するTunnel：`supurazako-local`（IDは `.env` の `CF_TUNNEL_ID`）
 - Tunnel専用のingress：`deploy/cloudflared.yml`（Git対象外。`deploy/cloudflared.example.yml` から作成）
 - 常駐設定：`deploy/image-dock-tunnel.service`
@@ -164,9 +206,9 @@ AccessとR2が未設定の状態では公開用サービスを有効化しない
 
 管理画面用Accessアプリと、Cloudflareアカウント（またはメールのワンタイムPIN）でログインできる再利用ポリシーを作成済みです。CloudflareのリソースIDは `.env` に、設定の記録はローカルの `data/cloudflare-state.json` に保存しています。どちらもGit対象外です。
 
-R2バケット `image-dock`、画像用カスタムドメイン、CORS、管理画面用DNSルートを設定済みです。`image-dock.service` と `image-dock-tunnel.service` はユーザーsystemdで自動起動を有効にして稼働しています。lingerも有効です。現在の `.env` は `AUTH_MODE=access`、`STORAGE_MODE=r2` です。
+R2バケット `image-dock`、画像用カスタムドメイン、CORS、管理画面用DNSルートを設定済みです。動画用の非公開バケット `video-dock` と、ブラウザから直接PUTするためのCORSも設定済みです。`image-dock.service` と `image-dock-tunnel.service` はユーザーsystemdで自動起動を有効にして稼働しています。lingerも有効です。現在の `.env` は `AUTH_MODE=access`、`STORAGE_MODE=r2` です。
 
-管理画面のAccessログインへの転送と、直接アクセスの認証拒否を確認済み。隔離した試験用HTTPリスナーから実際のR2へ画像をアップロードし、公開ドメインからWebPを取得・復号、CORS応答も確認しました。Cloudflareのブラウザログイン後の一連の操作は、本人による確認が必要です。ライブラリに「接続確認.png」という試験画像を1枚登録しています。
+管理画面のAccessログインへの転送と、直接アクセスの認証拒否を確認済み。隔離した試験用HTTPリスナーから実際のR2へ画像をアップロードし、公開ドメインからWebPを取得・復号、CORS応答も確認しました。動画も同じく実R2へpresigned PUTし、CORSプリフライト、MP4変換、期限付きURLからのダウンロード、原本削除まで確認済みです。Cloudflareのブラウザログイン後の一連の操作は、本人による確認が必要です。ライブラリに「接続確認.png」という試験画像を1枚登録しています。
 
 現在のS3認証情報は設定用APIトークンから公式の方法で導出しています。そのトークンを失効・更新する場合は、先にアプリのS3認証情報も差し替えてください。認証情報は `.env` だけに保存し、Gitには含めていません。
 
@@ -174,4 +216,4 @@ R2バケット `image-dock`、画像用カスタムドメイン、CORS、管理�
 
 AppleのHuman Interface Guidelinesの[レイアウト](https://developer.apple.com/design/human-interface-guidelines/layout)、[タイポグラフィ](https://developer.apple.com/design/human-interface-guidelines/typography)、[色](https://developer.apple.com/design/human-interface-guidelines/color)、[マテリアル](https://developer.apple.com/design/human-interface-guidelines/materials)を参考にしています。
 
-ライブラリを中心に、サイドバー、検索・追加ツールバー、画像グリッドを配置。システムフォント、明確な文字階層、ニュートラルな背景、主要操作だけの青色を使用します。補助のコピー形式はメニューにまとめ、ダークモード・狭い画面・キーボード操作・動きの低減にも対応しています。ネイティブのLiquid Glassを再現するものではなく、Web上で控えめな半透明ツールバーを使っています。
+ライブラリを中心に、サイドバー、検索・追加ツールバー、画像グリッドを配置。システムフォント、明確な文字階層、ニュートラルな背景、主要操作だけの青色を使用します。補助のコピー形式はメニューにまとめ、ダークモード・狭い画面・キーボード操作・動きの低減にも対応しています。動画ページはファイル単位の行リストで、変換状態とダウンロードを表示します。ネイティブのLiquid Glassを再現するものではなく、Web上で控えめな半透明ツールバーを使っています。

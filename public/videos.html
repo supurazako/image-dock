@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>動画 · Image Dock</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/videos.js" defer></script>
+</head>
+<body>
+  <svg class="icon-definitions" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><defs>
+    <symbol id="icon-library" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="17" height="17" rx="4"/><path d="m4 16 5-5 4 4 3-3 4 4"/><circle cx="15.5" cy="8.5" r="1.5"/></symbol>
+    <symbol id="icon-video" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="14" rx="3"/><path d="m10 9 4.5 3L10 15z"/></symbol>
+    <symbol id="icon-upload" viewBox="0 0 24 24"><path d="M12 15V3m-4 4 4-4 4 4M4 13v6a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-6"/></symbol>
+    <symbol id="icon-download" viewBox="0 0 24 24"><path d="M12 4v11m-4-4 4 4 4-4M5 20h14"/></symbol>
+    <symbol id="icon-link" viewBox="0 0 24 24"><path d="m10 14 4-4m-5-2 2-2a4.25 4.25 0 0 1 6 6l-2 2m-6-4-2 2a4.25 4.25 0 0 0 6 6l2-2"/></symbol>
+  </defs></svg>
+  <aside class="sidebar" aria-label="ライブラリナビゲーション">
+    <a href="/" class="brand"><span class="app-icon"><svg class="icon"><use href="#icon-library"/></svg></span>Image Dock</a>
+    <p class="sidebar-label">ライブラリ</p>
+    <a class="nav-item" href="/" aria-label="すべての画像"><svg class="icon"><use href="#icon-library"/></svg>すべての画像</a>
+    <a class="nav-item selected" href="/videos" aria-current="page" aria-label="動画"><svg class="icon"><use href="#icon-video"/></svg>動画</a>
+    <div class="sidebar-bottom"><p>保存して、<br>必要なときにダウンロード。</p><a id="logout" href="/cdn-cgi/access/logout" hidden>ログアウト</a></div>
+  </aside>
+  <div class="app-content">
+    <header class="toolbar"><span class="toolbar-title">動画</span><div class="toolbar-actions"><button id="add-files" class="primary" type="button"><svg class="icon" aria-hidden="true"><use href="#icon-upload"/></svg><span>追加</span></button></div></header>
+    <main id="library">
+      <section id="auth-message" class="message-panel" hidden><h1>もう一度、ログイン。</h1><p>認証の有効期限が切れました。ログインして続きをどうぞ。</p><a class="primary" href="/videos">ログインする</a></section>
+      <section id="workspace" hidden>
+        <div class="page-heading"><div><h1>動画</h1><p>保存して、必要なときにダウンロード。</p></div><span id="mode" class="storage-label"></span></div>
+        <div id="dropzone" tabindex="0" role="button" aria-label="動画を選択してアップロード" aria-busy="false">
+          <svg class="upload-symbol" aria-hidden="true"><use href="#icon-video"/></svg>
+          <h2>動画を追加</h2><p>ここにドロップ、またはファイルを選択。</p>
+          <span class="choose">ファイルを選択</span><small id="limit">MP4・MOV・WebMなど · 最大2GB</small>
+        </div>
+        <input id="files" type="file" accept="video/*" multiple hidden>
+        <p id="video-note" class="video-note">動画はMP4（H.264）に変換して保存します。元ファイルは変換後に削除されます。</p>
+        <p id="local-note" class="local-note" hidden>動画はR2モードで利用できます。現在はローカル保存モードです。</p>
+        <div class="library-heading"><h2>すべての動画 <span id="count"></span></h2><span class="sort-label">追加した順</span></div>
+        <div id="empty" class="empty-state" hidden><svg class="empty-symbol" aria-hidden="true"><use href="#icon-video"/></svg><h3 id="empty-title">最初の動画を追加しましょう</h3><p id="empty-description">アップロードすると、ここに並びます。</p></div>
+        <div id="video-list" class="video-list" aria-label="動画一覧"></div>
+        <button id="more" class="secondary" hidden>さらに読み込む</button>
+        <footer><svg class="icon" aria-hidden="true"><use href="#icon-download"/></svg><span>変換後は、いつでもダウンロード。</span></footer>
+      </section>
+      <p id="status" role="status" aria-live="polite"></p>
+    </main>
+  </div>
+</body>
+</html>

@@ -27,9 +27,14 @@ test('Access protects UI, API and local media; uploads and library persist', asy
   const headers = { origin, 'cf-access-jwt-assertion': token, 'x-file-name': encodeURIComponent('日本語.png') };
   try {
     let base = await start();
-    for (const path of ['/', '/app.js', '/api/images', '/media/2026-01-01/00000000-0000-0000-0000-000000000000.webp']) assert.equal((await fetch(`${base}${path}`)).status, 401);
+    for (const path of ['/', '/videos', '/app.js', '/videos.js', '/api/images', '/api/videos', '/media/2026-01-01/00000000-0000-0000-0000-000000000000.webp']) assert.equal((await fetch(`${base}${path}`)).status, 401);
     assert.equal((await fetch(base, { headers })).status, 200);
+    assert.equal((await fetch(`${base}/videos`, { headers })).status, 200);
+    assert.equal((await fetch(`${base}/videos.js`, { headers })).status, 200);
     assert.equal((await fetch(`${base}/api/login`, { method: 'POST', headers, body: '{}' })).status, 404);
+    const videoList = await (await fetch(`${base}/api/videos`, { headers })).json();
+    assert.equal(videoList.mode, 'local'); assert.equal(videoList.authMode, 'access'); assert.deepEqual(videoList.videos, []); assert.equal(videoList.maxBytes, 0);
+    assert.equal((await fetch(`${base}/api/videos/presign`, { method: 'POST', headers, body: JSON.stringify({ name: 'test.mp4', size: 1024, type: 'video/mp4' }) })).status, 501);
     assert.equal((await fetch(`${base}/api/images`, { method: 'POST', headers: { ...headers, origin: 'https://evil.example' }, body: 'x' })).status, 403);
     assert.equal((await fetch(`${base}/api/images`, { method: 'POST', headers, body: '<svg></svg>' })).status, 415);
     const png = await sharp({ create: { width: 3000, height: 100, channels: 4, background: { r: 22, g: 132, b: 107, alpha: 0.5 } } }).png().toBuffer();
@@ -88,13 +93,34 @@ test('explicit local development requires loopback origin, host and client', asy
   await assert.rejects(auth.verify({ headers: { host: 'localhost:3080' }, socket: { remoteAddress: '192.168.1.2' } }));
 });
 
-test('R2 image origin is permitted by CSP for clipboard fetching', async () => {
+test('R2 image and video origins are permitted by CSP', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'image-dock-csp-'));
-  const server = await createApp({ ...config, DATA_DIR: directory, STORAGE_MODE: 'r2', R2_ENDPOINT: 'https://test.r2.cloudflarestorage.com', R2_BUCKET: 'test', R2_ACCESS_KEY_ID: 'test', R2_SECRET_ACCESS_KEY: 'test', PUBLIC_BASE_URL: 'https://img.supurazako.com' }, { accessKeySet });
+  const server = await createApp({ ...config, DATA_DIR: directory, STORAGE_MODE: 'r2', R2_ENDPOINT: 'https://test.r2.cloudflarestorage.com', R2_BUCKET: 'test', R2_VIDEO_BUCKET: 'test-videos', R2_ACCESS_KEY_ID: 'test', R2_SECRET_ACCESS_KEY: 'test', PUBLIC_BASE_URL: 'https://img.supurazako.com' }, { accessKeySet });
   await new Promise(r => server.listen(0, '127.0.0.1', r));
   try {
     const response = await fetch(`http://127.0.0.1:${server.address().port}/`, { headers: { 'cf-access-jwt-assertion': await sign() } });
     assert.equal(response.status, 200);
-    assert.match(response.headers.get('content-security-policy'), /connect-src 'self' https:\/\/img\.supurazako\.com;/);
+    assert.match(response.headers.get('content-security-policy'), /connect-src 'self' https:\/\/img\.supurazako\.com https:\/\/test\.r2\.cloudflarestorage\.com https:\/\/test-videos\.test\.r2\.cloudflarestorage\.com;/);
+  } finally { await new Promise(r => server.close(r)); await rm(directory, { recursive: true, force: true }); }
+});
+
+test('video presigning validates input and records an upload', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'image-dock-video-'));
+  const server = await createApp({ ...config, DATA_DIR: directory, STORAGE_MODE: 'r2', R2_ENDPOINT: 'https://test.r2.cloudflarestorage.com', R2_BUCKET: 'test', R2_VIDEO_BUCKET: 'test-videos', R2_ACCESS_KEY_ID: 'test', R2_SECRET_ACCESS_KEY: 'test', PUBLIC_BASE_URL: 'https://img.supurazako.com' }, { accessKeySet });
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const headers = { origin, 'cf-access-jwt-assertion': await sign(), 'content-type': 'application/json' };
+  try {
+    const rejected = await fetch(`${base}/api/videos/presign`, { method: 'POST', headers, body: JSON.stringify({ name: 'notes.txt', size: 10, type: 'text/plain' }) });
+    assert.equal(rejected.status, 415);
+    const oversized = await fetch(`${base}/api/videos/presign`, { method: 'POST', headers, body: JSON.stringify({ name: 'large.mp4', size: 3 * 1024 ** 3, type: 'video/mp4' }) });
+    assert.equal(oversized.status, 413);
+    const response = await fetch(`${base}/api/videos/presign`, { method: 'POST', headers, body: JSON.stringify({ name: 'clip.mp4', size: 1024, type: 'video/mp4' }) });
+    assert.equal(response.status, 201);
+    const upload = await response.json();
+    assert.match(upload.uploadUrl, /X-Amz-Signature=/);
+    assert.equal(upload.contentType, 'video/mp4');
+    const list = await (await fetch(`${base}/api/videos`, { headers })).json();
+    assert.equal(list.videos.length, 1); assert.equal(list.videos[0].name, 'clip.mp4'); assert.equal(list.videos[0].status, 'uploading'); assert.equal(list.maxBytes, 2 * 1024 ** 3);
   } finally { await new Promise(r => server.close(r)); await rm(directory, { recursive: true, force: true }); }
 });
