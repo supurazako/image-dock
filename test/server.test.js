@@ -113,14 +113,14 @@ test('video presigning validates input and records an upload', async () => {
   try {
     const rejected = await fetch(`${base}/api/videos/presign`, { method: 'POST', headers, body: JSON.stringify({ name: 'notes.txt', size: 10, type: 'text/plain' }) });
     assert.equal(rejected.status, 415);
-    const oversized = await fetch(`${base}/api/videos/presign`, { method: 'POST', headers, body: JSON.stringify({ name: 'large.mp4', size: 3 * 1024 ** 3, type: 'video/mp4' }) });
+    const oversized = await fetch(`${base}/api/videos/presign`, { method: 'POST', headers, body: JSON.stringify({ name: 'large.mp4', size: 6 * 1024 ** 3, type: 'video/mp4' }) });
     assert.equal(oversized.status, 413);
     const response = await fetch(`${base}/api/videos/presign`, { method: 'POST', headers, body: JSON.stringify({ name: 'clip.mp4', size: 1024, type: 'video/mp4' }) });
     assert.equal(response.status, 201);
     const upload = await response.json();
     assert.match(upload.uploadUrl, /X-Amz-Signature=/);
-    assert.equal(upload.contentType, 'video/mp4');
+    assert.equal(upload.contentType, 'video/mp4'); assert.equal(upload.expiresIn, 43200);
     const list = await (await fetch(`${base}/api/videos`, { headers })).json();
-    assert.equal(list.videos.length, 1); assert.equal(list.videos[0].name, 'clip.mp4'); assert.equal(list.videos[0].status, 'uploading'); assert.equal(list.maxBytes, 2 * 1024 ** 3);
+    assert.equal(list.videos.length, 1); assert.equal(list.videos[0].name, 'clip.mp4'); assert.equal(list.videos[0].status, 'uploading'); assert.equal(list.maxBytes, 5 * 1024 ** 3);
   } finally { await new Promise(r => server.close(r)); await rm(directory, { recursive: true, force: true }); }
 });

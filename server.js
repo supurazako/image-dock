@@ -54,7 +54,7 @@ export async function createApp(env = process.env, { accessKeySet } = {}) {
     s3 = new S3Client({ endpoint: env.R2_ENDPOINT, region: 'auto', credentials: { accessKeyId: env.R2_ACCESS_KEY_ID, secretAccessKey: env.R2_SECRET_ACCESS_KEY } });
   }
   const videoBucket = env.R2_VIDEO_BUCKET || 'video-dock';
-  const maxVideoBytes = Number(env.MAX_VIDEO_BYTES || 2 * 1024 ** 3);
+  const maxVideoBytes = Number(env.MAX_VIDEO_BYTES || 5 * 1024 ** 3);
   if (!Number.isSafeInteger(maxVideoBytes) || maxVideoBytes < 1 || maxVideoBytes > 5 * 1024 ** 3) throw new Error('Invalid MAX_VIDEO_BYTES');
   const maxDimension = Number(env.MAX_DIMENSION || 2560);
   const quality = Number(env.WEBP_QUALITY || 85);
@@ -76,6 +76,8 @@ export async function createApp(env = process.env, { accessKeySet } = {}) {
   let videoChild = null;
   const ffmpegPath = env.FFMPEG_PATH || 'ffmpeg';
   const ffprobePath = env.FFPROBE_PATH || 'ffprobe';
+  const videoThreads = Number(env.VIDEO_THREADS || 0);
+  if (!Number.isInteger(videoThreads) || videoThreads < 0 || videoThreads > 64) throw new Error('Invalid VIDEO_THREADS');
 
   const publicVideo = row => ({ id: row.id, name: row.name, status: row.status, bytes: row.bytes, original_bytes: row.original_bytes, duration: row.duration, error: row.error, created: row.created, updated: row.updated });
 
@@ -136,7 +138,7 @@ export async function createApp(env = process.env, { accessKeySet } = {}) {
         '-hide_banner', '-loglevel', 'error', '-y', '-i', input,
         '-map', '0:v:0', '-map', '0:a?', '-map_metadata', '-1',
         '-vf', "scale='min(1920,iw)':'min(1920,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
-        '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p',
+        '-c:v', 'libx264', ...(videoThreads ? ['-threads', String(videoThreads)] : []), '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p',
         '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', output,
       ]);
       const size = (await stat(output)).size;
@@ -274,10 +276,10 @@ export async function createApp(env = process.env, { accessKeySet } = {}) {
           let id = shortId();
           while (db.prepare('SELECT 1 FROM videos WHERE id = ?').get(id)) id = shortId();
           const originalKey = `incoming/${id}.${extension}`;
-          const uploadUrl = await getSignedUrl(s3, new PutObjectCommand({ Bucket: videoBucket, Key: originalKey, ContentType: contentType }), { expiresIn: 3600 });
+          const uploadUrl = await getSignedUrl(s3, new PutObjectCommand({ Bucket: videoBucket, Key: originalKey, ContentType: contentType }), { expiresIn: 43200 });
           const now = new Date().toISOString();
           db.prepare('INSERT INTO videos (id, name, status, original_key, original_bytes, content_type, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(id, name, 'uploading', originalKey, size, contentType, now, now);
-          return json(201, { id, uploadUrl, contentType, expiresIn: 3600 });
+          return json(201, { id, uploadUrl, contentType, expiresIn: 43200 });
         }
         const videoAction = path.match(/^\/api\/videos\/([0-9A-Za-z-]{1,64})\/(complete|retry|download)$/);
         if (videoAction) {

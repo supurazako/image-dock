@@ -83,7 +83,7 @@ R2_ACCESS_KEY_ID=...
 R2_SECRET_ACCESS_KEY=...
 PUBLIC_BASE_URL=https://img.supurazako.com
 APP_ORIGIN=https://upload.supurazako.com
-MAX_VIDEO_BYTES=2147483648
+MAX_VIDEO_BYTES=5368709120
 ```
 
 APIキーはPC側のみで使用し、ブラウザには送信しません。保存キーは8文字の英数字ID（例：`https://img.supurazako.com/Ab3dE9xK.webp`）で、アップロードごとに新しいURLになります。期限付き署名URLは使いません。ファイル名を変えても既存URLは変化しません。
@@ -132,11 +132,11 @@ URL共有・画像表示だけでなく「画像をコピー」を使う場合�
 3. `deploy/r2-video-cors.json` のCORSを設定。
 4. `.env` の `R2_VIDEO_BUCKET=video-dock` と `MAX_VIDEO_BYTES` を設定。
 
-アップロードはブラウザからR2へ**presigned PUTで直接**送信します。Tunnelを経由しないため、Cloudflareの100MBリクエスト上限を受けません。アップロード完了後、サーバーが原本をR2から取得し、MP4（H.264／AAC、長辺1920px、CRF 23）に変換します。**変換版だけを保存し、元ファイルは変換成功後に削除します。** 変換に失敗した場合は原本を残すので、一覧の「再試行」からやり直せます。動画を削除すると、原本と変換版の両方をR2から削除します。
+アップロードはブラウザからR2へ**presigned PUTで直接**送信します。Tunnelを経由しないため、Cloudflareの100MBリクエスト上限を受けません。アップロードURLの有効期限は12時間です。長い動画は変換に時間がかかり、変換中はCPUを使用します。アップロード完了後、サーバーが原本をR2から取得し、MP4（H.264／AAC、長辺1920px、CRF 23）に変換します。**変換版だけを保存し、元ファイルは変換成功後に削除します。** 変換に失敗した場合は原本を残すので、一覧の「再試行」からやり直せます。動画を削除すると、原本と変換版の両方をR2から削除します。
 
 ダウンロードはAccess認証を通したうえで、5分間有効なpresigned URLへリダイレクトします。バケット自体は非公開なので、URLを知っているだけでは一覧できません。
 
-変換中の一時ファイルは `data/video-work-*` に置かれ、完了時に自動削除されます。`MAX_VIDEO_BYTES` の初期値は2GBです。
+変換中の一時ファイルは `data/video-work-*` に置かれ、完了時に自動削除されます。`MAX_VIDEO_BYTES` の初期値は5GBです。5GBを超える動画はmultipartアップロードが必要なため、現在は扱えません。
 
 ## Cloudflare Tunnel
 
@@ -167,7 +167,8 @@ journalctl --user -u image-dock -f
 - `WEBP_QUALITY=85`：WebP画質（1〜100）。非可逆圧縮。スクリーンショットの文字など、用途に合わせて調整してください
 - 小さい画像は拡大しません。WebPが元画像より大きくなる場合もあります
 - 1枚20MB、入力4000万画素まで。同時アップロード処理は2件
-- `MAX_VIDEO_BYTES=2147483648`：動画1本の上限（初期値2GB、最大5GB）
+- `MAX_VIDEO_BYTES=5368709120`：動画1本の上限（初期値5GB、最大5GB）
+- `VIDEO_THREADS=0`：ffmpegのスレッド数。0は自動。`8`などにすると変換中もPCを操作しやすい
 - `R2_VIDEO_BUCKET=video-dock`：動画用の非公開R2バケット
 - `data/library.sqlite`：画像名・公開URL、動画名・変換状態・サイズ・日時
 - `data/originals/`：画像の加工前原本。メタデータも含めてそのまま残るため非公開で保管
