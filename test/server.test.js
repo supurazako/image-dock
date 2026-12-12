@@ -119,8 +119,13 @@ test('video presigning validates input and records an upload', async () => {
     assert.equal(response.status, 201);
     const upload = await response.json();
     assert.match(upload.uploadUrl, /X-Amz-Signature=/);
-    assert.equal(upload.contentType, 'video/mp4'); assert.equal(upload.expiresIn, 43200);
+    assert.equal(upload.contentType, 'video/mp4'); assert.equal(upload.expiresIn, 43200); assert.equal(upload.passthrough, false);
+    const passthrough = await fetch(`${base}/api/videos/presign`, { method: 'POST', headers, body: JSON.stringify({ name: 'already.mp4', size: 2048, type: 'video/mp4', skipTranscode: true }) });
+    assert.equal(passthrough.status, 201);
+    const passthroughUpload = await passthrough.json();
+    assert.equal(passthroughUpload.passthrough, true);
+    assert.equal((await fetch(`${base}/api/videos/presign`, { method: 'POST', headers, body: JSON.stringify({ name: 'already.mov', size: 2048, type: 'video/quicktime', skipTranscode: true }) })).status, 415);
     const list = await (await fetch(`${base}/api/videos`, { headers })).json();
-    assert.equal(list.videos.length, 1); assert.equal(list.videos[0].name, 'clip.mp4'); assert.equal(list.videos[0].status, 'uploading'); assert.equal(list.maxBytes, 5 * 1024 ** 3);
+    assert.equal(list.videos.length, 2); assert.equal(list.videos.find(video => video.name === 'clip.mp4')?.status, 'uploading'); assert.equal(list.videos.find(video => video.name === 'already.mp4')?.passthrough, true); assert.equal(list.maxBytes, 5 * 1024 ** 3);
   } finally { await new Promise(r => server.close(r)); await rm(directory, { recursive: true, force: true }); }
 });

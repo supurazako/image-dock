@@ -104,6 +104,8 @@ footer .icon { width: 15px; height: 15px; }
 .message-panel { padding: 64px 0; }
 .message-panel p { color: var(--secondary); line-height: 1.8; margin: 20px 0 28px; }
 .video-note { margin: 12px 2px 0; color: var(--secondary); font-size: .75rem; line-height: 1.6; }
+.video-option { display: flex; align-items: center; gap: 8px; margin: 10px 2px 0; color: var(--secondary); font-size: .8125rem; line-height: 1.6; cursor: pointer; }
+.video-option input { width: 16px; height: 16px; accent-color: var(--accent-fill); flex-shrink: 0; }
 .local-note { margin: 16px 0 0; padding: 14px 16px; border: 1px solid var(--line); border-radius: 10px; color: var(--secondary); font-size: .875rem; line-height: 1.7; }
 .video-list { display: flex; flex-direction: column; gap: 10px; }
 .video-row { display: flex; align-items: center; gap: 16px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 14px; background: var(--page); }

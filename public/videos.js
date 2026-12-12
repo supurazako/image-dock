@@ -41,7 +41,7 @@ async function load(reset = false) {
   $('mode').textContent = result.mode === 'r2' ? 'R2・非公開' : 'ローカル保存';
   $('limit').textContent = `MP4・MOV・WebMなど · 最大${formatBytes(maxBytes || 2 * 1024 * 1024 * 1024)}`;
   const r2 = result.mode === 'r2';
-  $('add-files').hidden = !r2; $('dropzone').hidden = !r2; $('video-note').hidden = !r2; $('local-note').hidden = r2;
+  $('add-files').hidden = !r2; $('dropzone').hidden = !r2; $('video-note').hidden = !r2; $('video-option').hidden = !r2; $('local-note').hidden = r2;
   $('more').hidden = result.videos.length < 60;
   render();
   schedulePoll();
@@ -63,9 +63,10 @@ function render() {
     const name = document.createElement('p'); name.className = 'video-name'; name.textContent = video.name; name.title = video.name;
     const meta = document.createElement('p'); meta.className = 'video-meta';
     const date = new Date(video.created).toLocaleDateString('ja-JP');
+    const label = video.passthrough && (video.status === 'queued' || video.status === 'processing') ? '保存中…' : video.passthrough && video.status === 'failed' ? '保存に失敗' : statusLabel(video.status);
     const detail = video.status === 'ready'
-      ? [formatBytes(video.bytes), formatDuration(video.duration)].filter(Boolean).join(' · ')
-      : statusLabel(video.status);
+      ? [formatBytes(video.bytes), formatDuration(video.duration), video.passthrough ? '変換なし' : ''].filter(Boolean).join(' · ')
+      : label;
     meta.textContent = `${date} · ${detail}`;
     if (video.status === 'processing') meta.classList.add('processing');
     info.append(name, meta);
@@ -120,14 +121,16 @@ async function upload(files) {
   if (busy) return notice('アップロード完了後にもう一度お試しください。');
   if (!maxBytes) return notice('動画はR2モードで利用できます。', true);
   const list = [...files]; if (!list.length) return;
+  const passthrough = $('passthrough').checked;
   busy = true; $('dropzone').classList.add('uploading'); $('dropzone').setAttribute('aria-busy', 'true'); $('add-files').disabled = true; let success = 0;
   try {
     for (const file of list) {
       if (file.size > maxBytes) { notice(`${file.name}: 上限${formatBytes(maxBytes)}を超えています。`, true); continue; }
+      if (passthrough && !/\.(mp4|m4v)$/i.test(file.name)) { notice(`${file.name}: 変換済み保存はMP4のみ対応しています。`, true); continue; }
       let preset;
       try {
         notice(`アップロード中… ${file.name}`);
-        preset = await api('/api/videos/presign', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: file.name, size: file.size, type: file.type }) });
+        preset = await api('/api/videos/presign', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: file.name, size: file.size, type: file.type, skipTranscode: passthrough }) });
         await putFile(preset.uploadUrl, file, preset.contentType, percent => notice(`アップロード中… ${percent}%`));
       } catch (error) {
         if (preset) await api(`/api/videos/${encodeURIComponent(preset.id)}`, { method: 'DELETE' }).catch(() => {});

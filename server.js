@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import sharp from 'sharp';
 import { createAuth } from './auth.js';
-import { S3Client, PutObjectCommand, HeadObjectCommand, GetObjectCommand, DeleteObjectCommand } from '@aws-sdk/client-s3';
+import { S3Client, PutObjectCommand, HeadObjectCommand, GetObjectCommand, DeleteObjectCommand, CopyObjectCommand } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 
 const root = dirname(fileURLToPath(import.meta.url));
@@ -39,8 +39,9 @@ export async function createApp(env = process.env, { accessKeySet } = {}) {
     id TEXT PRIMARY KEY, name TEXT NOT NULL, status TEXT NOT NULL,
     original_key TEXT, stored_key TEXT, bytes INTEGER NOT NULL DEFAULT 0,
     original_bytes INTEGER NOT NULL DEFAULT 0, content_type TEXT,
-    duration REAL, error TEXT, created TEXT NOT NULL, updated TEXT NOT NULL
+    duration REAL, passthrough INTEGER NOT NULL DEFAULT 0, error TEXT, created TEXT NOT NULL, updated TEXT NOT NULL
   )`);
+  if (!db.prepare('PRAGMA table_info(videos)').all().some(c => c.name === 'passthrough')) db.exec('ALTER TABLE videos ADD COLUMN passthrough INTEGER NOT NULL DEFAULT 0');
   const mode = env.STORAGE_MODE || 'local';
   if (!['local', 'r2'].includes(mode)) throw new Error('Invalid STORAGE_MODE');
   let s3;
@@ -79,7 +80,7 @@ export async function createApp(env = process.env, { accessKeySet } = {}) {
   const videoThreads = Number(env.VIDEO_THREADS || 0);
   if (!Number.isInteger(videoThreads) || videoThreads < 0 || videoThreads > 64) throw new Error('Invalid VIDEO_THREADS');
 
-  const publicVideo = row => ({ id: row.id, name: row.name, status: row.status, bytes: row.bytes, original_bytes: row.original_bytes, duration: row.duration, error: row.error, created: row.created, updated: row.updated });
+  const publicVideo = row => ({ id: row.id, name: row.name, status: row.status, bytes: row.bytes, original_bytes: row.original_bytes, duration: row.duration, passthrough: Boolean(row.passthrough), error: row.error, created: row.created, updated: row.updated });
 
   function runProcess(command, args) {
     return new Promise((resolveProcess, rejectProcess) => {
@@ -121,6 +122,19 @@ export async function createApp(env = process.env, { accessKeySet } = {}) {
     db.prepare("UPDATE videos SET status = 'processing', error = NULL, updated = ? WHERE id = ?").run(new Date().toISOString(), id);
     let work;
     try {
+      if (row.passthrough) {
+        const head = await s3.send(new HeadObjectCommand({ Bucket: videoBucket, Key: row.original_key }));
+        const storedKey = `videos/${id}.mp4`;
+        await s3.send(new CopyObjectCommand({
+          Bucket: videoBucket, Key: storedKey, CopySource: `${videoBucket}/${row.original_key}`,
+          MetadataDirective: 'REPLACE', ContentType: 'video/mp4',
+          ContentDisposition: videoContentDisposition(row.name), CacheControl: 'private, max-age=0',
+        }));
+        try { await s3.send(new DeleteObjectCommand({ Bucket: videoBucket, Key: row.original_key })); }
+        catch (error) { console.error('Could not remove incoming video:', id, error.name); }
+        db.prepare("UPDATE videos SET status = 'ready', stored_key = ?, bytes = ?, duration = NULL, error = NULL, updated = ? WHERE id = ?").run(storedKey, head.ContentLength ?? row.original_bytes, new Date().toISOString(), id);
+        return;
+      }
       work = await mkdtemp(resolve(data, 'video-work-'));
       const extension = row.original_key.split('.').pop() || 'video';
       const input = resolve(work, `source.${extension}`);
@@ -152,7 +166,8 @@ export async function createApp(env = process.env, { accessKeySet } = {}) {
       db.prepare("UPDATE videos SET status = 'ready', stored_key = ?, bytes = ?, duration = ?, error = NULL, updated = ? WHERE id = ?").run(storedKey, size, duration, new Date().toISOString(), id);
     } catch (error) {
       console.error('Video processing failed:', id, error.code || error.name, (error.stderr || '').slice(-600));
-      db.prepare("UPDATE videos SET status = 'failed', error = ?, updated = ? WHERE id = ?").run('動画を変換できませんでした。形式を確認して再試行してください。', new Date().toISOString(), id);
+      const message = row.passthrough ? '動画を保存できませんでした。再試行してください。' : '動画を変換できませんでした。形式を確認して再試行してください。';
+      db.prepare("UPDATE videos SET status = 'failed', error = ?, updated = ? WHERE id = ?").run(message, new Date().toISOString(), id);
     } finally {
       if (work) await rm(work, { recursive: true, force: true });
     }
@@ -272,14 +287,16 @@ export async function createApp(env = process.env, { accessKeySet } = {}) {
           if (size > maxVideoBytes) throw fail(413, `動画は${Math.floor(maxVideoBytes / 1024 / 1024)}MBまでです。`);
           const extension = name.includes('.') ? name.split('.').pop().toLowerCase() : '';
           if (!Object.hasOwn(videoTypes, extension)) throw fail(415, 'MP4・MOV・WebM・MKVなどの動画を選んでください。');
-          const contentType = typeof input.type === 'string' && /^video\//.test(input.type) ? input.type : videoTypes[extension];
+          const passthrough = input.skipTranscode === true;
+          if (passthrough && !['mp4', 'm4v'].includes(extension)) throw fail(415, '変換済み保存はMP4ファイルを選んでください。');
+          const contentType = passthrough ? 'video/mp4' : typeof input.type === 'string' && /^video\//.test(input.type) ? input.type : videoTypes[extension];
           let id = shortId();
           while (db.prepare('SELECT 1 FROM videos WHERE id = ?').get(id)) id = shortId();
           const originalKey = `incoming/${id}.${extension}`;
           const uploadUrl = await getSignedUrl(s3, new PutObjectCommand({ Bucket: videoBucket, Key: originalKey, ContentType: contentType }), { expiresIn: 43200 });
           const now = new Date().toISOString();
-          db.prepare('INSERT INTO videos (id, name, status, original_key, original_bytes, content_type, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(id, name, 'uploading', originalKey, size, contentType, now, now);
-          return json(201, { id, uploadUrl, contentType, expiresIn: 43200 });
+          db.prepare('INSERT INTO videos (id, name, status, original_key, original_bytes, content_type, passthrough, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(id, name, 'uploading', originalKey, size, contentType, passthrough ? 1 : 0, now, now);
+          return json(201, { id, uploadUrl, contentType, passthrough, expiresIn: 43200 });
         }
         const videoAction = path.match(/^\/api\/videos\/([0-9A-Za-z-]{1,64})\/(complete|retry|download)$/);
         if (videoAction) {
