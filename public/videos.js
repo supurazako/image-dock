@@ -46,9 +46,9 @@ async function load(reset = false) {
   render();
   schedulePoll();
 }
-function action(label, run) {
+function action(label, run, extraClass = '') {
   const button = document.createElement('button');
-  button.type = 'button'; button.className = 'video-action'; button.textContent = label;
+  button.type = 'button'; button.className = `video-action${extraClass ? ` ${extraClass}` : ''}`; button.textContent = label;
   button.onclick = () => { try { Promise.resolve(run()).catch(e => notice(e.message, true)); } catch (e) { notice(e.message, true); } };
   return button;
 }
@@ -65,7 +65,7 @@ function render() {
     const date = new Date(video.created).toLocaleDateString('ja-JP');
     const label = video.passthrough && (video.status === 'queued' || video.status === 'processing') ? '保存中…' : video.passthrough && video.status === 'failed' ? '保存に失敗' : statusLabel(video.status);
     const detail = video.status === 'ready'
-      ? [formatBytes(video.bytes), formatDuration(video.duration), video.passthrough ? '変換なし' : ''].filter(Boolean).join(' · ')
+      ? [formatBytes(video.bytes), formatDuration(video.duration), video.passthrough ? '変換なし' : '', video.shared ? '共有中' : ''].filter(Boolean).join(' · ')
       : label;
     meta.textContent = `${date} · ${detail}`;
     if (video.status === 'processing') meta.classList.add('processing');
@@ -75,6 +75,26 @@ function render() {
     }
     const actions = document.createElement('div'); actions.className = 'video-actions';
     if (video.status === 'ready') {
+      if (video.shared) {
+        actions.append(action('リンクをコピー', async () => {
+          if (!video.sharedUrl) throw new Error('共有URLがありません。');
+          await navigator.clipboard.writeText(video.sharedUrl);
+          notice('共有リンクをコピーしました。');
+        }, 'video-share'));
+        actions.append(action('共有停止', async () => {
+          if (!confirm('共有リンクを停止しますか？\n公開URLは使えなくなります（外部サービスのキャッシュには残る場合があります）。')) return;
+          await api(`/api/videos/${encodeURIComponent(video.id)}/share`, { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+          await load(true);
+          notice('共有を停止しました。');
+        }));
+      } else {
+        actions.append(action('共有する', async () => {
+          const updated = await api(`/api/videos/${encodeURIComponent(video.id)}/share`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+          await load(true);
+          try { await navigator.clipboard.writeText(updated.sharedUrl); notice('共有リンクを作成してコピーしました。'); }
+          catch { notice('共有リンクを作成しました。「リンクをコピー」からコピーできます。'); }
+        }, 'video-share'));
+      }
       const download = document.createElement('a'); download.className = 'video-action video-download'; download.href = `/api/videos/${encodeURIComponent(video.id)}/download`; download.textContent = 'ダウンロード'; actions.append(download);
     }
     if (video.status === 'failed') {
@@ -91,7 +111,7 @@ function render() {
     }
     if (video.status !== 'processing') {
       actions.append(action('削除', async () => {
-        if (!confirm(`${video.name}を削除しますか？\n保存済みの動画ファイルも削除されます。`)) return;
+        if (!confirm(`${video.name}を削除しますか？\n${video.shared ? '共有リンクも停止し、' : ''}保存済みの動画ファイルも削除されます。`)) return;
         await api(`/api/videos/${encodeURIComponent(video.id)}`, { method: 'DELETE' });
         videos = videos.filter(item => item.id !== video.id);
         render(); notice('動画を削除しました。');

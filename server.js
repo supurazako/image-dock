@@ -39,9 +39,10 @@ export async function createApp(env = process.env, { accessKeySet } = {}) {
     id TEXT PRIMARY KEY, name TEXT NOT NULL, status TEXT NOT NULL,
     original_key TEXT, stored_key TEXT, bytes INTEGER NOT NULL DEFAULT 0,
     original_bytes INTEGER NOT NULL DEFAULT 0, content_type TEXT,
-    duration REAL, passthrough INTEGER NOT NULL DEFAULT 0, error TEXT, created TEXT NOT NULL, updated TEXT NOT NULL
+    duration REAL, passthrough INTEGER NOT NULL DEFAULT 0, shared_key TEXT, error TEXT, created TEXT NOT NULL, updated TEXT NOT NULL
   )`);
   if (!db.prepare('PRAGMA table_info(videos)').all().some(c => c.name === 'passthrough')) db.exec('ALTER TABLE videos ADD COLUMN passthrough INTEGER NOT NULL DEFAULT 0');
+  if (!db.prepare('PRAGMA table_info(videos)').all().some(c => c.name === 'shared_key')) db.exec('ALTER TABLE videos ADD COLUMN shared_key TEXT');
   const mode = env.STORAGE_MODE || 'local';
   if (!['local', 'r2'].includes(mode)) throw new Error('Invalid STORAGE_MODE');
   let s3;
@@ -80,7 +81,13 @@ export async function createApp(env = process.env, { accessKeySet } = {}) {
   const videoThreads = Number(env.VIDEO_THREADS || 0);
   if (!Number.isInteger(videoThreads) || videoThreads < 0 || videoThreads > 64) throw new Error('Invalid VIDEO_THREADS');
 
-  const publicVideo = row => ({ id: row.id, name: row.name, status: row.status, bytes: row.bytes, original_bytes: row.original_bytes, duration: row.duration, passthrough: Boolean(row.passthrough), error: row.error, created: row.created, updated: row.updated });
+  const publicShareBase = publicBase ? publicBase.href.replace(/\/$/, '') : '';
+  const publicVideo = row => ({
+    id: row.id, name: row.name, status: row.status, bytes: row.bytes, original_bytes: row.original_bytes,
+    duration: row.duration, passthrough: Boolean(row.passthrough), shared: Boolean(row.shared_key),
+    sharedUrl: row.shared_key ? `${publicShareBase}/${row.shared_key}` : null,
+    error: row.error, created: row.created, updated: row.updated,
+  });
 
   function runProcess(command, args) {
     return new Promise((resolveProcess, rejectProcess) => {
@@ -298,7 +305,7 @@ export async function createApp(env = process.env, { accessKeySet } = {}) {
           db.prepare('INSERT INTO videos (id, name, status, original_key, original_bytes, content_type, passthrough, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(id, name, 'uploading', originalKey, size, contentType, passthrough ? 1 : 0, now, now);
           return json(201, { id, uploadUrl, contentType, passthrough, expiresIn: 43200 });
         }
-        const videoAction = path.match(/^\/api\/videos\/([0-9A-Za-z-]{1,64})\/(complete|retry|download)$/);
+        const videoAction = path.match(/^\/api\/videos\/([0-9A-Za-z-]{1,64})\/(complete|retry|download|share)$/);
         if (videoAction) {
           if (!s3) throw fail(501, '動画はR2モードで利用できます。');
           const [, id, action] = videoAction;
@@ -330,6 +337,34 @@ export async function createApp(env = process.env, { accessKeySet } = {}) {
             enqueueVideo(id);
             return json(202, publicVideo(db.prepare('SELECT * FROM videos WHERE id = ?').get(id)));
           }
+          if (action === 'share' && req.method === 'POST') {
+            if (row.status !== 'ready' || !row.stored_key) throw fail(409, '変換が完了してから共有してください。');
+            if (row.shared_key) return json(200, publicVideo(row));
+            if (mode !== 'r2') throw fail(501, '共有はR2モードで利用できます。');
+            const shareKey = `shared-videos/${shortId(20)}.mp4`;
+            try {
+              await s3.send(new CopyObjectCommand({
+                Bucket: env.R2_BUCKET, Key: shareKey, CopySource: `${videoBucket}/${row.stored_key}`,
+                MetadataDirective: 'REPLACE', ContentType: 'video/mp4', ContentDisposition: 'inline', CacheControl: 'public, max-age=300',
+              }));
+            } catch (error) {
+              console.error('Could not create shared video copy:', id, error.name);
+              throw fail(502, '共有用のコピーを作成できませんでした。もう一度お試しください。');
+            }
+            db.prepare('UPDATE videos SET shared_key = ?, updated = ? WHERE id = ?').run(shareKey, new Date().toISOString(), id);
+            return json(200, publicVideo(db.prepare('SELECT * FROM videos WHERE id = ?').get(id)));
+          }
+          if (action === 'share' && req.method === 'DELETE') {
+            if (row.shared_key) {
+              try { await s3.send(new DeleteObjectCommand({ Bucket: env.R2_BUCKET, Key: row.shared_key })); }
+              catch (error) {
+                console.error('Could not delete shared video copy:', id, error.name);
+                throw fail(502, '共有を停止できませんでした。もう一度お試しください。');
+              }
+              db.prepare('UPDATE videos SET shared_key = NULL, updated = ? WHERE id = ?').run(new Date().toISOString(), id);
+            }
+            return json(200, publicVideo(db.prepare('SELECT * FROM videos WHERE id = ?').get(id)));
+          }
           throw fail(404, '見つかりません。');
         }
         const videoDelete = path.match(/^\/api\/videos\/([0-9A-Za-z-]{1,64})$/);
@@ -338,6 +373,13 @@ export async function createApp(env = process.env, { accessKeySet } = {}) {
           const row = db.prepare('SELECT * FROM videos WHERE id = ?').get(videoDelete[1]);
           if (!row) throw fail(404, '動画が見つかりません。');
           if (row.status === 'processing') throw fail(409, '変換中は削除できません。完了後にもう一度お試しください。');
+          if (row.shared_key) {
+            try { await s3.send(new DeleteObjectCommand({ Bucket: env.R2_BUCKET, Key: row.shared_key })); }
+            catch (error) {
+              console.error('Could not delete shared video copy:', row.id, error.name);
+              throw fail(502, '共有リンクを停止できませんでした。もう一度お試しください。');
+            }
+          }
           const queueIndex = videoQueue.indexOf(row.id);
           if (queueIndex !== -1) videoQueue.splice(queueIndex, 1);
           for (const key of [row.original_key, row.stored_key].filter(Boolean)) {
