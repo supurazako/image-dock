@@ -33,9 +33,9 @@
         <div id="dropzone" tabindex="0" role="button" aria-label="画像を選択してアップロード" aria-busy="false">
           <svg class="upload-symbol" aria-hidden="true"><use href="#icon-upload"/></svg>
           <h2>画像を追加</h2><p>ここにドロップ、または<span id="paste-hint">⌘V</span>で貼り付け。</p>
-          <span class="choose">ファイルを選択</span><small>PNG、JPEG、WebP、GIF · 1枚20MBまで</small>
+          <span class="choose">ファイルを選択</span><small>PNG、JPEG、WebP、GIF、HEIC · 1枚20MBまで</small>
         </div>
-        <input id="files" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
+        <input id="files" type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/heic,image/heif,.heic,.heif" multiple hidden>
         <div class="library-heading"><h2>すべての画像 <span id="count"></span></h2><span class="sort-label">追加した順</span></div>
         <div id="empty" class="empty-state" hidden><svg class="empty-symbol" aria-hidden="true"><use href="#icon-library"/></svg><h3 id="empty-title">最初の1枚を追加しましょう</h3><p id="empty-description">画像を貼り付けると、ここに並びます。</p></div>
         <div id="gallery" aria-label="画像一覧"></div>

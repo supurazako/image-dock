@@ -1,8 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm, readFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { tmpdir, homedir } from 'node:os';
 import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
 import sharp from 'sharp';
 import { generateKeyPair, exportJWK, createLocalJWKSet, SignJWT } from 'jose';
 import { createApp } from '../server.js';
@@ -15,6 +16,7 @@ const pair = await generateKeyPair('RS256');
 const jwk = await exportJWK(pair.publicKey);
 const accessKeySet = createLocalJWKSet({ keys: [{ ...jwk, kid: 'test' }] });
 const now = Math.floor(Date.now() / 1000);
+const heifConverter = [process.env.HEIF_CONVERT_PATH, 'heif-convert', join(homedir(), '.local/bin/heif-convert')].filter(Boolean).find(command => spawnSync(command, ['--version'], { stdio: 'ignore' }).status === 0);
 const sign = (overrides = {}, key = pair.privateKey) => new SignJWT({ iss: issuer, aud: 'test-app', sub: 'user-id', iat: now, exp: now + 3600, ...overrides }).setProtectedHeader({ alg: 'RS256', kid: 'test' }).sign(key);
 
 test('Access protects UI, API and local media; uploads and library persist', async () => {
@@ -128,5 +130,26 @@ test('video presigning validates input and records an upload', async () => {
     const list = await (await fetch(`${base}/api/videos`, { headers })).json();
     assert.equal(list.videos.length, 2); assert.equal(list.videos.find(video => video.name === 'clip.mp4')?.status, 'uploading'); assert.equal(list.videos.find(video => video.name === 'already.mp4')?.passthrough, true); assert.equal(list.maxBytes, 5 * 1024 ** 3);
     assert.equal((await fetch(`${base}/api/videos/${upload.id}/share`, { method: 'POST', headers, body: '{}' })).status, 409);
+  } finally { await new Promise(r => server.close(r)); await rm(directory, { recursive: true, force: true }); }
+});
+
+test('HEIC uploads are converted to WebP and the original HEIC is kept', { skip: !heifConverter && 'heif-convert is not installed' }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'image-dock-heic-'));
+  const server = await createApp({ ...config, DATA_DIR: directory, HEIF_CONVERT_PATH: heifConverter }, { accessKeySet });
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const headers = { origin, 'cf-access-jwt-assertion': await sign(), 'x-file-name': encodeURIComponent('IMG_0001.HEIC') };
+  try {
+    const heic = await readFile(new URL('./fixtures/photo.heic', import.meta.url));
+    const upload = await fetch(`${base}/api/images`, { method: 'POST', headers, body: heic });
+    assert.equal(upload.status, 201);
+    const image = await upload.json();
+    assert.equal(image.name, 'IMG_0001.HEIC'); assert.equal(image.original_bytes, heic.length);
+    assert.match(new URL(image.url).pathname, /\.webp$/);
+    const media = await fetch(`${base}${new URL(image.url).pathname}`, { headers });
+    assert.equal(media.headers.get('content-type'), 'image/webp');
+    const converted = await sharp(Buffer.from(await media.arrayBuffer())).metadata();
+    assert.equal(converted.format, 'webp'); assert.equal(converted.width, 64); assert.equal(converted.height, 48);
+    assert.deepEqual(await readFile(join(directory, 'originals', image.created.slice(0, 10), `${image.id}.heif`)), heic);
   } finally { await new Promise(r => server.close(r)); await rm(directory, { recursive: true, force: true }); }
 });

@@ -8,6 +8,7 @@
 - 画像コピー：PNGに変換してクリップボードへ。Xなどへ画像を貼り付ける用途（アニメーションは静止画）
 - 静止画はWebP化、縦横比を維持して長辺2560px以内に縮小、EXIFを除去。透過を維持
 - アニメーションGIF／WebPは元ファイルを配信。変換・縮小・メタデータ除去は行わない
+- HEIC（iPhone写真など）は `heif-convert` でデコードしてWebP化。元のHEICは原本として保存
 - 原本はPCの `data/originals/YYYY-MM-DD/ID.ext` に非公開で保存
 - 動画は `/videos` の別ページ。非公開R2バケットへ保存し、MP4（H.264）に変換。元ファイルは変換後に削除
 - 動画はブラウザからR2へ直接アップロードし、ダウンロードは期限付きURL。Tunnelの100MB制限を通らない
@@ -41,7 +42,7 @@ Accessは `img.supurazako.com` のR2画像には付けないでください。�
 
 ## 起動
 
-Node.js 24以降（node:sqliteを利用）。このPCではNode.js 26で検証しています。動画機能には `ffmpeg` と `ffprobe` も必要です。
+Node.js 24以降（node:sqliteを利用）。このPCではNode.js 26で検証しています。動画機能には `ffmpeg` と `ffprobe`、HEIC対応には `heif-convert` も必要です。
 
 ```bash
 cd ~/workspace/image-dock
@@ -49,6 +50,8 @@ npm ci
 cp .env.example .env
 chmod 600 .env
 ```
+
+HEIC対応のため、Debian/Ubuntuでは `sudo apt install libheif-examples` を実行して `heif-convert` を用意します。PATHにない場合は `.env` の `HEIF_CONVERT_PATH` に絶対パスを設定してください。
 
 Access・R2・Tunnelの設定を行ってから `npm start` で起動し、`https://upload.supurazako.com` を開きます。Cloudflare Access側でログインした後にライブラリが開きます。
 
@@ -186,12 +189,13 @@ journalctl --user -u image-dock -f
 - `MAX_DIMENSION=2560`：静止画の最大辺（64〜16384）
 - `WEBP_QUALITY=85`：WebP画質（1〜100）。非可逆圧縮。スクリーンショットの文字など、用途に合わせて調整してください
 - 小さい画像は拡大しません。WebPが元画像より大きくなる場合もあります
-- 1枚20MB、入力4000万画素まで。同時アップロード処理は2件
+- 1枚20MB、入力8000万画素まで。同時アップロード処理は2件
+- `HEIF_CONVERT_PATH=heif-convert`：HEICのデコードに使うコマンド。PATHにない場合は絶対パス
 - `MAX_VIDEO_BYTES=5368709120`：動画1本の上限（初期値5GB、最大5GB）
 - `VIDEO_THREADS=0`：ffmpegのスレッド数。0は自動。`8`などにすると変換中もPCを操作しやすい
 - `R2_VIDEO_BUCKET=video-dock`：動画用の非公開R2バケット
 - `data/library.sqlite`：画像名・公開URL、動画名・変換状態・サイズ・日時
-- `data/originals/`：画像の加工前原本。メタデータも含めてそのまま残るため非公開で保管
+- `data/originals/`：画像の加工前原本（PNG・JPEG・WebP・GIF・HEIC）。メタデータも含めてそのまま残るため非公開で保管
 - `data/images/`：ローカル保存モードの配信ファイル
 - `data/video-work-*`：動画変換中の一時ディレクトリ。完了時に自動削除
 - `.env`：秘密情報。Git対象外。画像・動画データもGit対象外
@@ -209,7 +213,7 @@ npm test
 npm audit --omit=dev
 ```
 
-Accessで保護された画面・API・配信、Origin制限、画像形式の検証、WebP変換、原本保存、履歴の永続化、動画のpresign入力検証とCSPをHTTP経由で確認します。JWTの署名・issuer・audience・期限・nbf・必須claimの拒否と、開発モードのloopback制限も検証します。動画は実際のR2でアップロード・MP4変換・ダウンロード・原本削除まで確認済みです。DNS・Tunnel接続とブラウザのクリップボード動作は、それぞれの環境設定後に確認が必要です。
+Accessで保護された画面・API・配信、Origin制限、画像形式の検証、WebP変換、原本保存、履歴の永続化、動画のpresign入力検証とCSP、HEICからWebPへの変換と原本保存をHTTP経由で確認します。JWTの署名・issuer・audience・期限・nbf・必須claimの拒否と、開発モードのloopback制限も検証します。動画は実際のR2でアップロード・MP4変換・ダウンロード・原本削除まで確認済みです。DNS・Tunnel接続とブラウザのクリップボード動作は、それぞれの環境設定後に確認が必要です。
 
 ## このPCで使用する公開先
 
@@ -233,6 +237,8 @@ R2バケット `image-dock`、画像用カスタムドメイン、CORS、管理�
 管理画面のAccessログインへの転送と、直接アクセスの認証拒否を確認済み。隔離した試験用HTTPリスナーから実際のR2へ画像をアップロードし、公開ドメインからWebPを取得・復号、CORS応答も確認しました。動画も同じく実R2へpresigned PUTし、CORSプリフライト、MP4変換、期限付きURLからのダウンロード、原本削除まで確認済みです。共有も、公開コピー作成、Accessなしでの公開URL取得、共有停止後の公開コピー削除まで確認済みです。Cloudflareのブラウザログイン後の一連の操作は、本人による確認が必要です。ライブラリに「接続確認.png」という試験画像を1枚登録しています。
 
 現在のS3認証情報は設定用APIトークンから公式の方法で導出しています。そのトークンを失効・更新する場合は、先にアプリのS3認証情報も差し替えてください。認証情報は `.env` だけに保存し、Gitには含めていません。
+
+HEIC変換用の `heif-convert` はこのPCの `~/.local/bin/heif-convert` に配置し、`.env` の `HEIF_CONVERT_PATH` から参照しています。
 
 ## デザイン
 

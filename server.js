@@ -1,9 +1,10 @@
 import http from 'node:http';
 import { randomBytes } from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { spawn, execFile } from 'node:child_process';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { mkdir, readFile, writeFile, mkdtemp, stat, rm } from 'node:fs/promises';
 import { pipeline } from 'node:stream/promises';
+import { promisify } from 'node:util';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
@@ -13,7 +14,9 @@ import { S3Client, PutObjectCommand, HeadObjectCommand, GetObjectCommand, Delete
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 
 const root = dirname(fileURLToPath(import.meta.url));
-const types = { png: 'image/png', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif' };
+const types = { png: 'image/png', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif', heif: 'image/heif' };
+const maxInputPixels = 80_000_000;
+const execFileAsync = promisify(execFile);
 const videoTypes = { mp4: 'video/mp4', m4v: 'video/mp4', mov: 'video/quicktime', webm: 'video/webm', mkv: 'video/x-matroska', avi: 'video/x-msvideo', mpeg: 'video/mpeg', mpg: 'video/mpeg', '3gp': 'video/3gpp', ts: 'video/mp2t', m2ts: 'video/mp2t', ogv: 'video/ogg' };
 const fail = (status, message) => Object.assign(new Error(message), { status });
 const idAlphabet = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
@@ -72,6 +75,22 @@ export async function createApp(env = process.env, { accessKeySet } = {}) {
       chunks.push(chunk);
     }
     return Buffer.concat(chunks);
+  }
+  const heifConvertPath = env.HEIF_CONVERT_PATH || 'heif-convert';
+  async function heifToPng(buffer) {
+    const work = await mkdtemp(resolve(data, 'heic-'));
+    try {
+      const input = resolve(work, 'input.heic');
+      const output = resolve(work, 'output.png');
+      await writeFile(input, buffer);
+      await execFileAsync(heifConvertPath, ['--quiet', input, output], { timeout: 180_000, maxBuffer: 4 * 1024 * 1024 });
+      let file = output;
+      try { await stat(file); }
+      catch { file = resolve(work, 'output-1.png'); }
+      return await readFile(file);
+    } finally {
+      await rm(work, { recursive: true, force: true });
+    }
   }
   const videoQueue = [];
   let videoBusy = false;
@@ -225,21 +244,27 @@ export async function createApp(env = process.env, { accessKeySet } = {}) {
           try {
             const buffer = await body(req, 20 * 1024 * 1024);
             let info;
-            try { info = await sharp(buffer, { limitInputPixels: 40_000_000, animated: true }).metadata(); }
+            try { info = await sharp(buffer, { limitInputPixels: maxInputPixels, animated: true }).metadata(); }
             catch { throw fail(415, '読み取れる画像を選んでください。'); }
-            if (!types[info.format]) throw fail(415, 'PNG・JPEG・WebP・GIFに対応しています。');
+            if (!types[info.format]) throw fail(415, 'PNG・JPEG・WebP・GIF・HEICに対応しています。');
             let id = shortId();
             while (db.prepare('SELECT 1 FROM images WHERE id = ?').get(id)) id = shortId();
-            const animated = (info.pages || 1) > 1;
+            const isHeif = info.format === 'heif';
+            const animated = !isHeif && (info.pages || 1) > 1;
             let output = buffer;
             let format = info.format;
             if (!animated) {
               try {
-                output = await sharp(buffer, { limitInputPixels: 40_000_000 }).rotate()
+                let source = buffer;
+                if (isHeif && info.compression !== 'av1') source = await heifToPng(buffer);
+                output = await sharp(source, { limitInputPixels: maxInputPixels }).rotate()
                   .resize(maxDimension, maxDimension, { fit: 'inside', withoutEnlargement: true })
                   .webp({ quality, alphaQuality: 100, smartSubsample: true }).toBuffer();
                 format = 'webp';
-              } catch { throw fail(415, '画像を変換できません。別の画像をお試しください。'); }
+              } catch (error) {
+                console.error('Image conversion failed:', info.format, error.name, error.message?.slice(0, 200));
+                throw fail(415, isHeif ? 'HEIC画像を変換できませんでした。heif-convertの設定を確認してください。' : '画像を変換できません。別の画像をお試しください。');
+              }
             }
             const date = new Date().toISOString().slice(0, 10);
             const key = `${id}.${format === 'jpeg' ? 'jpg' : format}`;
