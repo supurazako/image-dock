@@ -4,6 +4,7 @@ import { mkdtemp, rm, readFile } from 'node:fs/promises';
 import { tmpdir, homedir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import sharp from 'sharp';
 import { generateKeyPair, exportJWK, createLocalJWKSet, SignJWT } from 'jose';
 import { createApp } from '../server.js';
@@ -16,7 +17,9 @@ const pair = await generateKeyPair('RS256');
 const jwk = await exportJWK(pair.publicKey);
 const accessKeySet = createLocalJWKSet({ keys: [{ ...jwk, kid: 'test' }] });
 const now = Math.floor(Date.now() / 1000);
-const heifConverter = [process.env.HEIF_CONVERT_PATH, 'heif-convert', join(homedir(), '.local/bin/heif-convert')].filter(Boolean).find(command => spawnSync(command, ['--version'], { stdio: 'ignore' }).status === 0);
+const heifPluginDir = [process.env.LIBHEIF_PLUGIN_PATH, join(homedir(), '.local/lib/libheif/plugins')].filter(Boolean).find(dir => existsSync(join(dir, 'libheif-ffmpegdec.so')));
+const heifConvertEnv = { ...process.env, ...(heifPluginDir ? { LIBHEIF_PLUGIN_PATH: heifPluginDir } : {}) };
+const heifConverter = [process.env.HEIF_CONVERT_PATH, 'heif-convert', join(homedir(), '.local/bin/heif-convert')].filter(Boolean).find(command => spawnSync(command, ['--list-decoders'], { env: heifConvertEnv, encoding: 'utf8' }).stdout?.includes('ffmpeg'));
 const sign = (overrides = {}, key = pair.privateKey) => new SignJWT({ iss: issuer, aud: 'test-app', sub: 'user-id', iat: now, exp: now + 3600, ...overrides }).setProtectedHeader({ alg: 'RS256', kid: 'test' }).sign(key);
 
 test('Access protects UI, API and local media; uploads and library persist', async () => {
@@ -133,9 +136,9 @@ test('video presigning validates input and records an upload', async () => {
   } finally { await new Promise(r => server.close(r)); await rm(directory, { recursive: true, force: true }); }
 });
 
-test('HEIC uploads are converted to WebP and the original HEIC is kept', { skip: !heifConverter && 'heif-convert is not installed' }, async () => {
+test('HEIC uploads are converted to WebP and the original HEIC is kept', { skip: !heifConverter && 'heif-convert with ffmpeg decoder is not installed' }, async () => {
   const directory = await mkdtemp(join(tmpdir(), 'image-dock-heic-'));
-  const server = await createApp({ ...config, DATA_DIR: directory, HEIF_CONVERT_PATH: heifConverter }, { accessKeySet });
+  const server = await createApp({ ...config, DATA_DIR: directory, HEIF_CONVERT_PATH: heifConverter, HEIF_DECODER: 'ffmpeg', LIBHEIF_PLUGIN_PATH: heifPluginDir }, { accessKeySet });
   await new Promise(r => server.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${server.address().port}`;
   const headers = { origin, 'cf-access-jwt-assertion': await sign(), 'x-file-name': encodeURIComponent('IMG_0001.HEIC') };

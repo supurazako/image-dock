@@ -77,13 +77,16 @@ export async function createApp(env = process.env, { accessKeySet } = {}) {
     return Buffer.concat(chunks);
   }
   const heifConvertPath = env.HEIF_CONVERT_PATH || 'heif-convert';
+  const heifDecoder = env.HEIF_DECODER || 'ffmpeg';
   async function heifToPng(buffer) {
     const work = await mkdtemp(resolve(data, 'heic-'));
     try {
       const input = resolve(work, 'input.heic');
       const output = resolve(work, 'output.png');
       await writeFile(input, buffer);
-      await execFileAsync(heifConvertPath, ['--quiet', input, output], { timeout: 180_000, maxBuffer: 4 * 1024 * 1024 });
+      const childEnv = { ...process.env };
+      if (env.LIBHEIF_PLUGIN_PATH) childEnv.LIBHEIF_PLUGIN_PATH = env.LIBHEIF_PLUGIN_PATH;
+      await execFileAsync(heifConvertPath, ['--quiet', ...(heifDecoder ? ['-d', heifDecoder] : []), input, output], { timeout: 180_000, maxBuffer: 4 * 1024 * 1024, env: childEnv });
       let file = output;
       try { await stat(file); }
       catch { file = resolve(work, 'output-1.png'); }

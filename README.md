@@ -8,7 +8,7 @@
 - 画像コピー：PNGに変換してクリップボードへ。Xなどへ画像を貼り付ける用途（アニメーションは静止画）
 - 静止画はWebP化、縦横比を維持して長辺2560px以内に縮小、EXIFを除去。透過を維持
 - アニメーションGIF／WebPは元ファイルを配信。変換・縮小・メタデータ除去は行わない
-- HEIC（iPhone写真など）は `heif-convert` でデコードしてWebP化。元のHEICは原本として保存
+- HEIC（iPhone写真など）は `heif-convert` のFFmpegデコーダでデコードしてWebP化。元のHEICは原本として保存
 - 原本はPCの `data/originals/YYYY-MM-DD/ID.ext` に非公開で保存
 - 動画は `/videos` の別ページ。非公開R2バケットへ保存し、MP4（H.264）に変換。元ファイルは変換後に削除
 - 動画はブラウザからR2へ直接アップロードし、ダウンロードは期限付きURL。Tunnelの100MB制限を通らない
@@ -42,7 +42,7 @@ Accessは `img.supurazako.com` のR2画像には付けないでください。�
 
 ## 起動
 
-Node.js 24以降（node:sqliteを利用）。このPCではNode.js 26で検証しています。動画機能には `ffmpeg` と `ffprobe`、HEIC対応には `heif-convert` も必要です。
+Node.js 24以降（node:sqliteを利用）。このPCではNode.js 26で検証しています。動画機能には `ffmpeg` と `ffprobe`、HEIC対応には `heif-convert` と `libheif-plugin-ffmpegdec` も必要です。
 
 ```bash
 cd ~/workspace/image-dock
@@ -51,7 +51,7 @@ cp .env.example .env
 chmod 600 .env
 ```
 
-HEIC対応のため、Debian/Ubuntuでは `sudo apt install libheif-examples` を実行して `heif-convert` を用意します。PATHにない場合は `.env` の `HEIF_CONVERT_PATH` に絶対パスを設定してください。
+HEIC対応のため、Debian/Ubuntuでは `sudo apt install libheif-examples libheif-plugin-ffmpegdec` を実行して `heif-convert` とFFmpegデコーダプラグインを用意します。PATHやプラグインディレクトリが標準外の場合は `.env` の `HEIF_CONVERT_PATH` / `LIBHEIF_PLUGIN_PATH` に絶対パスを設定してください。
 
 Access・R2・Tunnelの設定を行ってから `npm start` で起動し、`https://upload.supurazako.com` を開きます。Cloudflare Access側でログインした後にライブラリが開きます。
 
@@ -191,6 +191,8 @@ journalctl --user -u image-dock -f
 - 小さい画像は拡大しません。WebPが元画像より大きくなる場合もあります
 - 1枚20MB、入力8000万画素まで。同時アップロード処理は2件
 - `HEIF_CONVERT_PATH=heif-convert`：HEICのデコードに使うコマンド。PATHにない場合は絶対パス
+- `HEIF_DECODER=ffmpeg`：HEICのデコーダ。libde265は10-bit 4:4:4のタイル画像で色が壊れることがあるためFFmpegを使う
+- `LIBHEIF_PLUGIN_PATH=`：`libheif-ffmpegdec.so` が標準のプラグインディレクトリにない場合の場所
 - `MAX_VIDEO_BYTES=5368709120`：動画1本の上限（初期値5GB、最大5GB）
 - `VIDEO_THREADS=0`：ffmpegのスレッド数。0は自動。`8`などにすると変換中もPCを操作しやすい
 - `R2_VIDEO_BUCKET=video-dock`：動画用の非公開R2バケット
@@ -238,7 +240,7 @@ R2バケット `image-dock`、画像用カスタムドメイン、CORS、管理�
 
 現在のS3認証情報は設定用APIトークンから公式の方法で導出しています。そのトークンを失効・更新する場合は、先にアプリのS3認証情報も差し替えてください。認証情報は `.env` だけに保存し、Gitには含めていません。
 
-HEIC変換用の `heif-convert` はこのPCの `~/.local/bin/heif-convert` に配置し、`.env` の `HEIF_CONVERT_PATH` から参照しています。
+HEIC変換用の `heif-convert` はこのPCの `~/.local/bin/heif-convert`、FFmpegデコーダプラグインは `~/.local/lib/libheif/plugins/libheif-ffmpegdec.so` に配置し、`.env` の `HEIF_CONVERT_PATH` / `HEIF_DECODER` / `LIBHEIF_PLUGIN_PATH` から参照しています。
 
 ## デザイン
 
